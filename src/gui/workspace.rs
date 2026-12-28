@@ -1794,6 +1794,13 @@ impl ZaloGuiApp {
                                             {
                                                 self.folder_modal_open = true;
                                             }
+                                            if ui
+                                                .small_button("✨")
+                                                .on_hover_text(lang.pick("Trợ lý AI nhóm", "AI group assistant"))
+                                                .clicked()
+                                            {
+                                                self.open_ai_digest();
+                                            }
                                             if let Some(name) = next_active {
                                                 self.settings.active_chat_folder = name;
                                                 self.settings.save();
@@ -5342,9 +5349,8 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     ui.add_space(10.0);
-                                    // LLM: nút tóm tắt (StubProvider → toast "sắp có").
                                     let sum_btn = egui::Button::new(
-                                        RichText::new("✨ Tóm tắt nhóm (sắp có)")
+                                        RichText::new("✨ Tóm tắt nhóm bằng AI")
                                             .size(11.5)
                                             .color(pal.primary_hover),
                                     )
@@ -5357,38 +5363,7 @@ impl ZaloGuiApp {
                                         .on_hover_cursor(CursorIcon::PointingHand)
                                         .clicked()
                                     {
-                                        let uin = self.user_uin.clone();
-                                        let threads_snap = self.threads.clone();
-                                        let gid = ws_id.clone();
-                                        let tx = self.event_tx.clone();
-                                        self.group_summary_pending =
-                                            Some("⏳ Đang tổng hợp tóm tắt nhóm…".to_string());
-                                        std::thread::spawn(move || {
-                                            let db = crate::store::db_path_for_account(&uin);
-                                            let msg = match crate::store::MessageStore::open(&db) {
-                                                Ok(store) => {
-                                                    let gctx = crate::group_llm::build_group_context(
-                                                        &store,
-                                                        &threads_snap,
-                                                        &gid,
-                                                    );
-                                                    let p = crate::group_llm::StubProvider;
-                                                    match crate::group_llm::LlmProvider::summarize(
-                                                        &p, &gctx,
-                                                    ) {
-                                                        Ok(s) => s,
-                                                        Err(e) => e.to_string(),
-                                                    }
-                                                }
-                                                Err(_) => {
-                                                    "chưa cấu hình LLM — tính năng tóm tắt nhóm sắp có"
-                                                        .to_string()
-                                                }
-                                            };
-                                            let _ = tx.send(crate::gui::GuiEvent::GroupSummaryReady {
-                                                message: msg,
-                                            });
-                                        });
+                                        self.open_ai_digest_for(&ws_id);
                                     }
                                 });
                             let scroll_id = Id::new(("drw_sec_ext_scroll", d_id.as_str()));
@@ -5404,10 +5379,6 @@ impl ZaloGuiApp {
                                 ui.scroll_to_rect(focus_rect, Some(Align::Center));
                             }
                         }
-                            if let Some(m) = self.group_summary_pending.take() {
-                                self.show_toast(m);
-                            }
-
                         // ── SECTION 3: Ảnh/Video (4-column grid + "Xem tất cả" like native Zalo) ──
                         {
                             let sec_media_id = Id::new(("drw_sec_media", d_id.as_str()));
@@ -8529,7 +8500,7 @@ impl ZaloGuiApp {
                         || self.schedule_modal_open
                         || self.saved_modal_open
                         || self.reminder_modal_open
-                        || self.folder_modal_open
+                        || self.folder_modal_open || self.ai_digest.is_open()
                         || self.forward_msg.is_some()
                         || self.mention_profile_sheet.is_some()
                         || self.image_viewer.is_some()
@@ -8952,7 +8923,7 @@ impl ZaloGuiApp {
                                                 || self.schedule_modal_open
                                                 || self.saved_modal_open
                                                 || self.reminder_modal_open
-                                                || self.folder_modal_open
+                                                || self.folder_modal_open || self.ai_digest.is_open()
                                                 || self.forward_msg.is_some()
                                                 || self.mention_profile_sheet.is_some()
                                                 || self.image_viewer.is_some()
@@ -12596,6 +12567,7 @@ impl ZaloGuiApp {
         self.render_reminder_ui(ctx, pal);
         self.render_edit_history_modal(ctx, pal);
         self.render_folder_modal(ctx, pal);
+        self.render_ai_digest_window(ctx, pal);
         self.render_settings_modal(ctx, pal);
         self.render_hidden_pin_modal(ctx, pal);
 

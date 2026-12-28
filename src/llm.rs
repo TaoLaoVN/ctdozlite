@@ -185,6 +185,12 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Vec<String> {
         if !api_key.trim().is_empty() {
             r = r.bearer_auth(api_key.trim());
         }
+        // Anthropic's model list is a native endpoint, outside its OpenAI-compatible layer.
+        if base.starts_with("https://api.anthropic.com/") {
+            r = r
+                .header("anthropic-version", "2023-06-01")
+                .header("x-api-key", api_key.trim());
+        }
         r
     };
     if let Ok(resp) = get(format!("{base}/models")).send().await {

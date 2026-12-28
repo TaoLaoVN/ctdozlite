@@ -7369,6 +7369,25 @@ impl ZaloGuiApp {
                                                         });
                                                     ui.add_space(10.0);
                                                 }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (label, vendor) in [
+                                                        ("Claude", "anthropic"),
+                                                        ("OpenAI", "openai"),
+                                                        ("Gemini", "google"),
+                                                        ("DeepSeek", "deepseek"),
+                                                    ] {
+                                                        let Some(v) = crate::llm::vendor_def(vendor) else {
+                                                            continue;
+                                                        };
+                                                        let picked = self.settings.llm_base_url == v.base_url;
+                                                        if ui.selectable_label(picked, label).clicked() && !picked {
+                                                            self.settings.llm_base_url = v.base_url.to_string();
+                                                            self.settings.llm_model.clear();
+                                                            self.ai_digest.models.clear();
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
                                                 ui.label(RichText::new("Base URL (tương thích OpenAI)").color(pal.text_primary).size(12.2));
                                                 ui.add_space(2.0);
                                                 ui.add_sized(
@@ -7382,9 +7401,9 @@ impl ZaloGuiApp {
                                                 ui.add_space(2.0);
                                                 ui.add_sized(
                                                     [card_w, 30.0],
-                                                    egui::TextEdit::singleline(&mut self.settings.llm_api_key)
+                                                    egui::TextEdit::singleline(&mut self.ai_digest.key_draft)
                                                         .vertical_align(Align::Center)
-                                                        .hint_text("sk-... (biến CTDOZ_API_KEY ưu tiên hơn)")
+                                                        .hint_text("Nhập key mới, để trống = giữ key đã lưu")
                                                         .password(true),
                                                 );
                                                 ui.add_space(8.0);
@@ -7394,23 +7413,31 @@ impl ZaloGuiApp {
                                                     [card_w, 30.0],
                                                     egui::TextEdit::singleline(&mut self.settings.llm_model)
                                                         .vertical_align(Align::Center)
-                                                        .hint_text("agnes-2.0-flash — trống = theo opencode.json"),
+                                                        .hint_text("Bấm Kiểm tra kết nối để xem danh sách model"),
                                                 );
+                                                if !self.ai_digest.models.is_empty() {
+                                                    ui.add_space(4.0);
+                                                    egui::ComboBox::from_id_salt("llm_model_pick")
+                                                        .selected_text("Chọn model")
+                                                        .show_ui(ui, |ui| {
+                                                            for m in &self.ai_digest.models {
+                                                                ui.selectable_value(&mut self.settings.llm_model, m.clone(), m);
+                                                            }
+                                                        });
+                                                }
                                                 ui.add_space(10.0);
                                                 ui.horizontal(|ui| {
                                                     if settings_btn_primary(ui, "Lưu", pal).clicked() {
-                                                        self.settings.save();
-                                                        self.show_toast("Đã lưu cấu hình AI");
+                                                        self.save_ai_settings();
                                                     }
-                                                    if settings_btn_secondary(ui, "Kiểm tra kết nối", pal).clicked() {
-                                                        let ep = crate::llm::UnifiedProvider::from_settings(
-                                                            &self.settings.llm_base_url.clone(),
-                                                            &self.settings.llm_api_key.clone(),
-                                                            &self.settings.llm_model.clone(),
-                                                        )
-                                                        .ep;
-                                                        self.llm_test_result = Some(format!("{} · {}", ep.source, ep.model));
-                                                        self.llm_test_pending = true;
+                                                    if settings_btn_secondary(ui, "Kiểm tra kết nối", pal).clicked()
+                                                        && !self.llm_test_pending
+                                                    {
+                                                        self.test_ai_connection();
+                                                    }
+                                                    if settings_btn_secondary(ui, "Mở Trợ lý AI nhóm", pal).clicked() {
+                                                        self.settings_modal_open = false;
+                                                        self.open_ai_digest();
                                                     }
                                                     if let Some(ref r) = self.llm_test_result {
                                                         ui.label(RichText::new(format!("→ {r}")).color(pal.text_secondary).size(11.5));
@@ -7528,7 +7555,7 @@ impl ZaloGuiApp {
                                                                     "Bạn đang sử dụng phiên bản mới nhất".to_string()
                                                                 }
                                                             } else {
-                                                                "Tự động kiểm tra và nhận bản cập nhật mới".to_string()
+                                                                "Tự động báo khi repo chính có bản mới (không tự cài)".to_string()
                                                             };
                                                             let sub_col = if has_update {
                                                                 pal.accent_online
@@ -8560,7 +8587,7 @@ impl ZaloGuiApp {
                                         ));
                                     } else {
                                         meta_parts.push(
-                                            "⚠️ Thiếu mã SHA-256 (không thể tự cập nhật)".to_string(),
+                                            "Bản tự build: chỉ báo, không tự cài".to_string(),
                                         );
                                     }
                                     if !meta_parts.is_empty() {
