@@ -3,6 +3,89 @@
 Mọi thay đổi đáng chú ý của `ctdozlite` được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
 Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes](docs/adr/0003-changelog-policy.md).
 
+## [Unreleased]
+
+## [0.2.1-beta3] - 2026-12-28
+
+> **Bản thử nghiệm `v0.2.1-beta3`:** Hoàn tất toàn bộ các bản vá hẹn giờ & nhắc hẹn, chế độ dán bảng tính Excel (`image`/`text`/`ask`), nối đầy đủ 3 tùy chọn Cài đặt (hình nền avatar, tin nhắn nhanh `/`, tìm GIF), bản dịch giao diện tiếng Anh, sửa lỗi chỉnh sửa/thu hồi tin nhắn và xử lý cắt khung soạn tin khi mở thanh thông tin bên phải.
+
+### Sửa lỗi & Cải thiện
+
+- **Hẹn giờ gửi tin nhắn & Nhắc hẹn (`#386`, `#388`, `#393`, `#394`, [PR #411](https://github.com/ctdoteam1110/ctdozlite/pull/411), [PR #417](https://github.com/ctdoteam1110/ctdozlite/pull/417), [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):**
+  - Tách tin hẹn giờ gửi thất bại khỏi banner `Tiếp theo:`; nút **Gửi ngay** chiếm quyền nguyên tử (`sending`) thay vì xóa trước khi gửi để giữ nguyên hàng và cho phép thử lại khi mất mạng.
+  - Sửa nút chọn nhanh `Mai 08:00` luôn trỏ đúng 08:00 ngày mai, cập nhật nhãn `Tối nay 18:00` theo ngày thực tế, và giữ thông báo lỗi định dạng giờ trong bộ chọn nhắc hẹn.
+  - Tách nháp tin hẹn giờ khỏi ô soạn tin chính và hiển thị đúng người nhận khi sửa lịch hẹn.
+  - Nhắc hẹn đến hạn không còn tự xóa bản ghi (`notified_at`), bổ sung nút hoãn `Nhắc +15p` và giữ đích nhảy tới tin nhắn chưa tải.
+- **Chế độ dán nội dung từ Excel (`#401`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Tôn trọng đầy đủ `excel_paste_mode` (`image` / `text` / `ask`) khi clipboard chứa đồng thời văn bản và ảnh bitmap, kèm modal **"Dán nội dung Excel"** hiển thị số dòng văn bản & kích thước ảnh.
+- **Nối 3 tùy chọn trong Cài đặt (`#403`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Hoạt động thực tế cho `use_avatar_as_wallpaper`, `quick_messages_enabled` (nút `/` + gợi ý tin nhắn nhanh), và `enable_gif_search` (tab `GIF` + danh mục tìm kiếm trong bảng nhãn dán).
+- **Bản địa hóa giao diện tiếng Anh (`#407`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Mở rộng dịch `UiLang::En` cho thanh bên, trạng thái hoạt động, tiêu đề hội thoại, banner, trạng thái đã nhận/đã xem và thanh thông tin bên phải.
+- **Bảo vệ nội dung khi sửa tin nhắn (`#389`, [PR #416](https://github.com/ctdoteam1110/ctdozlite/pull/416)):** Dừng gửi tin thay thế và giữ lại tin gốc + nội dung đang sửa nếu thu hồi tin cũ thất bại.
+- **Sửa lỗi hiển thị UI (`#414`, [PR #415](https://github.com/ctdoteam1110/ctdozlite/pull/415), `dcbcdf6`):** Giới hạn chiều rộng modal chi tiết bình chọn & xuống dòng thẻ người bầu, sửa cắt tab thanh bên, tự cuộn đầu danh sách khi tìm kiếm, dự phòng chiều cao khi thanh icon soạn tin xuống dòng (lúc mở thanh thông tin bên phải) và thêm khoảng cách cho nhãn vai trò nhóm (`Trưởng nhóm` / `Phó nhóm`).
+
+## [0.2.1-beta2] - 2026-12-27
+
+> **Bản thử nghiệm `v0.2.1-beta2`:** Tổng hợp các bản vá tìm kiếm FTS5 (`from:` & chống rơi kết quả trùng nội dung khác hội thoại), lịch sử sửa tin nhắn, phím tắt khung soạn thảo, modal Thư mục chat mới đồng bộ giao diện, danh sách Đã lưu, xem ảnh/CSV, tối ưu RAM Linux và thêm `martllm`.
+
+### Tính năng mới & Giao diện
+
+- **Thiết kế lại modal Quản lý thư mục chat (`8187fc4`) & mở lối vào khi danh sách trống (`#399`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)):** Modal phẳng đồng bộ `ThemePalette` (backdrop mờ bấm ra ngoài/`Esc` để đóng, header icon Lucide, ô nhập full-width + nút `+ Thêm` màu chủ đạo, thẻ thư mục gọn) và nút tạo/quản lý thư mục luôn sẵn sàng ngay cả khi chưa có thư mục nào.
+- **Thêm nhà cung cấp AI `martllm` vào `VENDOR_REGISTRY` & sửa TUI đọc `env_key` theo provider ([PR #408](https://github.com/ctdoteam1110/ctdozlite/pull/408)).**
+
+### Sửa lỗi & Hiệu năng
+
+- **Sửa tìm kiếm bỏ sót tin trùng nội dung ở hội thoại khác & đồng nhất bộ lọc `from:`/`has:` trong chat (`#396`, [PR #410](https://github.com/ctdoteam1110/ctdozlite/pull/410)):** Khử trùng kết quả RAM + SQLite/FTS5 theo `(thread_id, msg_id)` thay vì so text; dùng chung bộ phân tích truy vấn có cấu trúc giữa thanh tìm kiếm bên trái và lọc trong hội thoại.
+- **Sửa "Xem lịch sử sửa" không tìm thấy bản cũ & lệch giờ chỉnh sửa (`#397`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)):** Di chuyển bản ghi `message_edits` sang `new_msg_id` theo transaction (hỗ trợ sửa nhiều lần liên tiếp) và chuẩn hóa timestamp ms/s không còn nhân `* 1000` hai lần.
+- **Sửa nút `★ Đã lưu` không mở modal & giữ nguyên ô nhập khi gõ ngày hạn sai (`#395`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Sửa trùng phím `Ctrl+Shift+X` (tách khỏi chụp màn hình, chỉ bật/tắt thanh RTF) & `Shift+Enter` thay thế vùng văn bản đang chọn (`#398`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Sửa trình xem ảnh kéo ngang ảnh dài & cuộn chuột nhảy bước zoom quá lớn (`#402`, [PR #409](https://github.com/ctdoteam1110/ctdozlite/pull/409)).**
+- **Bấm Lưu khi chưa sửa nội dung trong chế độ Sửa không còn gửi thêm tin trùng (`#385`, [PR #390](https://github.com/ctdoteam1110/ctdozlite/pull/390)).**
+- **Chặn sự kiện `chat.delete` làm trắng dòng xem trước ở sidebar & bỏ qua dòng rỗng cũ khi nạp SQLite ([PR #404](https://github.com/ctdoteam1110/ctdozlite/pull/404)).**
+- **Xem trước CSV giữ nguyên ô nhiều dòng trong ngoặc kép trên cùng một hàng (`#400`, [PR #406](https://github.com/ctdoteam1110/ctdozlite/pull/406)).**
+- **Tối ưu bộ nhớ trên Linux (`glibc` `mallopt`) trả bộ nhớ buffer worker về hệ điều hành ([PR #405](https://github.com/ctdoteam1110/ctdozlite/pull/405)).**
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@JayChauhan2](https://github.com/JayChauhan2) ([PR #390](https://github.com/ctdoteam1110/ctdozlite/pull/390)), [@trungdev05](https://github.com/trungdev05) ([PR #404](https://github.com/ctdoteam1110/ctdozlite/pull/404), [PR #405](https://github.com/ctdoteam1110/ctdozlite/pull/405)), [@mvanhorn](https://github.com/mvanhorn) ([PR #406](https://github.com/ctdoteam1110/ctdozlite/pull/406)) và [@al-global-tech](https://github.com/al-global-tech) ([PR #408](https://github.com/ctdoteam1110/ctdozlite/pull/408)).
+
+## [0.2.1-beta] - 2026-12-26
+
+> **Bản thử nghiệm `v0.2.1-beta`:** Tổng hợp các bản vá tối ưu hiệu năng CPU/khay hệ thống Windows, loại hội thoại tắt thông báo khỏi badge tổng, chụp màn hình toàn cục `Ctrl+Alt+S`, `@mention`/`@All`, bình chọn nhóm lưu SQLite, thông báo sự kiện nhóm và xem phóng to ảnh chờ gửi.
+
+### Tính năng mới
+
+- **Chụp màn hình toàn cục `Ctrl+Alt+S` kèm overlay chú thích (`#361`, [PR #362](https://github.com/ctdoteam1110/ctdozlite/pull/362)):** Chụp vùng màn hình đa DPI (vẽ mũi tên, chữ, undo/redo) qua tiến trình helper chạy nền, dán/đính kèm thẳng vào khung soạn thảo.
+- **Lưu bình chọn nhóm (`group.poll`) vào SQLite & nâng cấp giao diện bình chọn ([PR #376](https://github.com/ctdoteam1110/ctdozlite/pull/376)):** Giữ trọn metadata bình chọn trong `raw_json` khi đồng bộ/khởi động lại, hỗ trợ tạo mới, thêm lựa chọn và khóa bình chọn ngay trong nhóm.
+- **Thông báo sự kiện thành viên & quản trị nhóm ([PR #378](https://github.com/ctdoteam1110/ctdozlite/pull/378)):** Hiển thị 9 loại thông báo hệ thống (vào/rời/xóa/chặn thành viên, bổ nhiệm/gỡ phó nhóm, đổi tên/ảnh/link nhóm) và đồng bộ trực tiếp danh sách thành viên/ghim nhóm.
+- **Huy hiệu số tin chưa đọc trên icon khay hệ thống Windows (`#370`, [PR #371](https://github.com/ctdoteam1110/ctdozlite/pull/371)):** Khi thu xuống khay, icon hiện số tin chưa đọc (`1..99+`) kèm tooltip; tự trở về icon thường khi đã đọc hết.
+- **Xem phóng to ảnh chờ gửi & nút `×` gỡ riêng từng tệp ([PR #367](https://github.com/ctdoteam1110/ctdozlite/pull/367)):** Bấm thumbnail ảnh trong hàng chờ để phóng to (có LRU cache, nhấn `Esc` không xóa hàng chờ), bấm `×` để gỡ từng tệp.
+- **Thêm nhà cung cấp AI `atlascloud` vào `VENDOR_REGISTRY` ([PR #372](https://github.com/ctdoteam1110/ctdozlite/pull/372)).**
+
+### Sửa lỗi & Hiệu năng
+
+- **Giảm CPU khi chờ xuống ~0,4%, ẩn hoàn toàn cửa sổ khi thu xuống khay Windows & khôi phục font emoji (`#379`, `#380`, `#381`, `#382`, [PR #383](https://github.com/ctdoteam1110/ctdozlite/pull/383)):** Giữ cờ `WS_EX_WINDOWEDGE` chấm dứt vòng lặp repaint 60fps trên Windows, giảm nhịp khung hình cảnh lễ hội (tự đóng băng sau 30s nhàn rỗi), dùng `DWMWA_CLOAK` khi ẩn xuống khay và luôn nạp font `noto_emoji` để khử lệch khoảng cách emoji.
+- **Loại hội thoại đã tắt thông báo (mute) khỏi toàn bộ badge chưa đọc tổng ([PR #375](https://github.com/ctdoteam1110/ctdozlite/pull/375)):** Taskbar, icon khay hệ thống, Dock, thanh điều hướng, tiêu đề cửa sổ và tab thư mục không còn cộng dồn tin thường từ nhóm/chat đã mute (vẫn giữ số `@mention`/`@All` và tự đếm lại khi hết hẹn giờ mute).
+- **Sửa bộ chọn `@mention`/`@All`, giao thức gửi tag, lưu tag vào bản nháp SQLite và báo nhắc tên trong nhóm mute ([PR #365](https://github.com/ctdoteam1110/ctdozlite/pull/365)).**
+- **Không bật nhầm cửa sổ cuộc gọi đến khi gọi từ điện thoại (`#366`, [PR #368](https://github.com/ctdoteam1110/ctdozlite/pull/368)), cập nhật tự động `.deb`/`.rpm` trên Linux ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)) và cho phép tải/xem trước từ CDN `dlfl.vn`/`dlfl.me`/`dlmd.me` (`#363`, [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)).**
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@michaelphung-03](https://github.com/michaelphung-03) ([PR #365](https://github.com/ctdoteam1110/ctdozlite/pull/365), [PR #367](https://github.com/ctdoteam1110/ctdozlite/pull/367), [PR #375](https://github.com/ctdoteam1110/ctdozlite/pull/375), [PR #376](https://github.com/ctdoteam1110/ctdozlite/pull/376), [PR #378](https://github.com/ctdoteam1110/ctdozlite/pull/378)), [@khanh-clumsy](https://github.com/khanh-clumsy) ([PR #362](https://github.com/ctdoteam1110/ctdozlite/pull/362), [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)), [@teexiii](https://github.com/teexiii) ([PR #371](https://github.com/ctdoteam1110/ctdozlite/pull/371)), [@hotamago](https://github.com/hotamago) ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)), [@binyangzhu000-sudo](https://github.com/binyangzhu000-sudo) ([PR #372](https://github.com/ctdoteam1110/ctdozlite/pull/372)) và [@nbzezo](https://github.com/nbzezo).
+
+## [0.2.1] - 2026-12-24
+
+> **Bản vá cho `v0.2.0`:** Sửa cửa sổ cuộc gọi bật nhầm khi gọi từ điện thoại, sửa cập nhật tự động cho bản cài `.deb`/`.rpm` trên Linux và lỗi tiến trình mới không mở lại sau khi cập nhật, cho phép xem trước/tải file từ các CDN Zalo mới.
+
+### Sửa lỗi
+
+- **Không còn bật cửa sổ "cuộc gọi đến" khi bạn gọi đi từ app Zalo trên điện thoại (`#366`, [PR #368](https://github.com/ctdoteam1110/ctdozlite/pull/368)):** Bỏ việc dựng cuộc gọi đến giả từ gói `answer` của thiết bị khác, bỏ qua gói `request` do chính tài khoản phát ra và nhớ các cuộc gọi đã được thiết bị khác xử lý.
+- **Cập nhật tự động trên Linux cho bản cài `.deb`/`.rpm` ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)):** Ứng dụng tải đúng gói cùng định dạng (tự chọn bản Legacy theo glibc), hỏi mật khẩu qua `pkexec`, kiểm SHA-256 rồi cài bằng `apt-get`/`dnf`/`zypper` và tự mở lại. Bản AppImage được thay tại chỗ.
+- **Mở lại ứng dụng sau khi cập nhật trên mọi nền tảng ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)):** Tiến trình mới chờ bản cũ đóng và nhả khoá single-instance (tối đa 20 giây), giữ nguyên thư mục dữ liệu `--data-dir`.
+- **Xem trước và tải file từ CDN Zalo `dlfl.vn` / `dlfl.me` / `dlmd.me` (`#363`, [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)):** Thêm vào danh sách host tin cậy; cookie phiên vẫn không được gửi tới các CDN này.
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@hotamago](https://github.com/hotamago) ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)), [@khanh-clumsy](https://github.com/khanh-clumsy) ([PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364), `#363`) và [@kaiserdevondo](https://github.com/kaiserdevondo) (`#366`).
+
 ## [0.2.0] - 2026-12-23
 
 > **Phát hành chính thức `v0.2.0`:** Nâng cấp toàn diện lên `eframe`/`egui 0.38.1`, ra mắt hệ thống **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust** (`plugin/theme` + `plugin/extension`), thanh định dạng văn bản RTF (`Ctrl+Shift+X`), thông báo gốc **Windows 11 WinRT Toast** + **huy hiệu Taskbar**, popup **Thông tin tài khoản**, thanh **Khôi phục (5s)** khi xóa/thu hồi tin nhắn, tìm kiếm không dấu **FTS5**, webcam native và hàng loạt bản vá ổn định & bảo mật.
