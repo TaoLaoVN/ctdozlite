@@ -13720,6 +13720,22 @@ impl ZaloGuiApp {
             viewer.zoom = new_zoom;
         }
 
+        let pinch = super::touch::pinch_frame(ctx);
+        if let Some(gesture) = pinch
+            .gesture
+            .filter(|g| stage_area_rect.contains(g.center_pos))
+        {
+            let (zoom, pan) = super::touch::image_viewer_pinch_zoom(
+                viewer.zoom,
+                viewer.pan,
+                gesture.center_pos - stage_area_rect.center(),
+                gesture.translation_delta,
+                gesture.zoom_delta,
+            );
+            viewer.zoom = zoom;
+            viewer.pan = pan;
+        }
+
         let disp_w = (base_w * viewer.zoom).max(48.0);
         let disp_h = (base_h * viewer.zoom).max(48.0);
 
@@ -13757,7 +13773,7 @@ impl ZaloGuiApp {
                     );
                     painter.rect_stroke(img_rect, CornerRadius::ZERO, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
 
-                    if bg_resp.dragged_by(egui::PointerButton::Primary) {
+                    if pinch.gesture.is_none() && bg_resp.dragged_by(egui::PointerButton::Primary) {
                         viewer.pan += bg_resp.drag_delta();
                         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
                         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
@@ -13768,14 +13784,14 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    if bg_resp.double_clicked() {
+                    if !pinch.press_was_pinch && bg_resp.double_clicked() {
                         if (viewer.zoom - 1.0).abs() < 0.05 {
                             viewer.zoom = 2.0;
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
                         }
-                    } else if bg_resp.clicked() {
+                    } else if !pinch.press_was_pinch && bg_resp.clicked() {
                         let ptr = bg_resp
                             .interact_pointer_pos()
                             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
@@ -14697,6 +14713,22 @@ impl ZaloGuiApp {
             }
         }
 
+        let pinch = super::touch::pinch_frame(ctx);
+        let pinch_accum_id = Id::new("map_viewer_pinch_accum");
+        if let Some(gesture) = pinch.gesture {
+            let accum = ctx.data(|d| d.get_temp::<f32>(pinch_accum_id).unwrap_or(1.0));
+            let (steps, accum) = super::touch::map_pinch_steps(accum, gesture.zoom_delta);
+            ctx.data_mut(|d| d.insert_temp(pinch_accum_id, accum));
+            viewer.drag_offset = Vec2::ZERO;
+            if steps > 0 {
+                viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+            } else if steps < 0 {
+                viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<f32>(pinch_accum_id));
+        }
+
         let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
         let raw_h = (stage_area_rect.height() - 48.0)
             .clamp(240.0, 512.0)
@@ -14756,7 +14788,7 @@ impl ZaloGuiApp {
                     Rect::from_center_size(bg_rect.center(), Vec2::new(map_w as f32, map_h as f32));
                 let map_painter = ui.painter().with_clip_rect(map_rect);
 
-                if bg_resp.dragged() {
+                if pinch.gesture.is_none() && bg_resp.dragged() {
                     viewer.drag_offset += bg_resp.drag_delta();
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if bg_resp.drag_stopped() && viewer.drag_offset.length_sq() > 1.0 {
@@ -14773,7 +14805,7 @@ impl ZaloGuiApp {
                     viewer.center_lat = new_lat;
                     viewer.center_lon = new_lon;
                     viewer.drag_offset = Vec2::ZERO;
-                } else if bg_resp.clicked() {
+                } else if !pinch.press_was_pinch && bg_resp.clicked() {
                     if let Some(ptr) = bg_resp.interact_pointer_pos() {
                         if !map_rect.contains(ptr) {
                             should_close = true;

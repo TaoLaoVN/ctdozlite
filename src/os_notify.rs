@@ -320,7 +320,7 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
 /// Collapse whitespace/newlines and truncate to `max_chars` characters
 /// (char boundary safe). Appends "…" when truncated.
 pub(crate) fn compact_text(raw: &str, max_chars: usize) -> String {
-    let collapsed = raw
+    let collapsed = crate::e2ee_envelope::display_text(raw)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

@@ -14,6 +14,8 @@ pub mod crypto;
 pub mod doc_preview;
 /// Attachment downloads: idle-bounded, cancellable, resumable only when safe.
 pub mod download;
+/// Recognition of undecryptable end-to-end encrypted message envelopes.
+pub mod e2ee_envelope;
 pub mod endpoints;
 pub mod feed;
 pub mod gui;

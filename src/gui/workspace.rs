@@ -8683,6 +8683,7 @@ impl ZaloGuiApp {
                         self.force_scroll_to_bottom = false;
                     }
                     let force_snap = self.force_scroll_to_bottom && jump_index.is_none();
+                    super::touch::update_long_press(ctx);
                     let mut chat_scroll_area = egui::ScrollArea::vertical()
                         .id_salt(("chat_scroll", &thread_id))
                         .max_width(chat_host_w)
@@ -8690,7 +8691,7 @@ impl ZaloGuiApp {
                         .auto_shrink([false, false])
                         .scroll_source(egui::scroll_area::ScrollSource {
                             scroll_bar: true,
-                            drag: egui::scroll_area::DragScroll::Never,
+                            drag: egui::scroll_area::DragScroll::OnTouch,
                             mouse_wheel: true,
                         })
                         .scroll_bar_visibility(

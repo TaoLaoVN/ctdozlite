@@ -34,6 +34,7 @@ mod poll_card;
 mod reactions_dialog;
 mod stickers;
 mod theme;
+mod touch;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(windows)]
@@ -68,6 +69,7 @@ pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
     REACTION_LIST,
 };
+pub use touch::{image_viewer_pinch_zoom, map_pinch_steps, LongPressInput, LongPressTracker};
 pub use worker::WorkerCmd;
 #[cfg(windows)]
 pub use worker::{
@@ -3319,7 +3321,7 @@ fn format_incoming_notification_text(
     } else {
         thread_name.to_string()
     };
-    let preview_raw = text_raw.trim();
+    let preview_raw = crate::e2ee_envelope::display_text(text_raw).trim();
     let preview_short = if preview_raw.chars().count() > 96 {
         let s: String = preview_raw.chars().take(96).collect();
         format!("{s}…")
