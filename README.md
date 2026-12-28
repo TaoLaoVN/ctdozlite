@@ -11,6 +11,16 @@
 
 Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối trực tiếp API & WebSocket của Zalo Web/PC — **không Electron, không Chromium, không Node.js**.
 
+> [!NOTE]
+> **Đây là bản fork** của [ctdoteam1110/ctdozlite](https://github.com/ctdoteam1110/ctdozlite), có thêm:
+> - **Windows ARM64:** tải tại [Releases của fork](https://github.com/TaoLaoVN/ctdozlite/releases) (bản thử nghiệm, chưa ký số nên SmartScreen có thể cảnh báo).
+> - **Cảm ứng:** vuốt để cuộn tin nhắn, nhấn giữ để mở menu, zoom ảnh và bản đồ bằng hai ngón. Mới qua kiểm thử tự động, chưa thử trên màn hình thật.
+> - **Tóm tắt nhóm bằng AI:** dùng dịch vụ AI do bạn tự cấu hình, mặc định tắt với mọi nhóm.
+>
+> **Giới hạn:** app chưa giải mã được tin mã hóa đầu cuối; các tin này chỉ xem được trên điện thoại.
+>
+> Các liên kết tải, huy hiệu và tài liệu bên dưới là của dự án gốc.
+
 - **Tải nhanh:** [Website](https://ctdozlite.ctdo.net/) · [GitHub Releases](https://github.com/ctdoteam1110/ctdozlite/releases) · [Hướng dẫn cài đặt](docs/CAI_DAT.md)
 - **Tra cứu trước khi mở Issue:** [Tính năng & giới hạn](docs/TINH_NANG.md) · [Lỗi đã biết](docs/DA_BIET.md) · [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md)
 
