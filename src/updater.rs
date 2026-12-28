@@ -434,6 +434,18 @@ pub struct GitHubReleaseMetadata {
     pub sha256sums_url: Option<String>,
 }
 
+impl GitHubReleaseMetadata {
+    /// Keep the "new version" notice but drop everything an install needs. This is a custom
+    /// build: installing the upstream release would overwrite its changes.
+    pub fn clear_install_asset(&mut self) {
+        self.download_url = None;
+        self.asset_name = None;
+        self.asset_size = 0;
+        self.expected_sha256 = None;
+        self.sha256sums_url = None;
+    }
+}
+
 /// Compare semantic versions (`"v0.0.4"` > `"0.0.3"`, `"0.1.7"` > `"0.1.7-beta"`, `"0.1.7-beta.2"` > `"0.1.7-beta"`).
 pub fn is_newer_semver(remote: &str, current: &str) -> bool {
     #[derive(Eq, PartialEq)]
@@ -828,9 +840,9 @@ fn update_banner_text(
 ) -> (String, String) {
     let title = format!("ctdozlite — Có bản cập nhật mới v{latest_version}");
     let body = if release_title.trim().is_empty() {
-        format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật tự động.")
+        format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Xem chi tiết trong ứng dụng.")
     } else {
-        format!("{release_title} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật ngay!")
+        format!("{release_title} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Xem chi tiết trong ứng dụng.")
     };
     (title, body)
 }

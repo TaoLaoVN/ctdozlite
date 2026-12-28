@@ -7441,6 +7441,9 @@ pub(crate) fn is_missing_or_raw_quote_text(text: Option<&str>) -> bool {
 
 /// Canonical display summary for a `ChatMessage` when it is quoted in a reply.
 pub(crate) fn quote_preview_text(quoted: &ChatMessage) -> String {
+    if crate::e2ee_envelope::is_e2ee_envelope(&quoted.text) {
+        return crate::e2ee_envelope::E2EE_PLACEHOLDER.to_string();
+    }
     let raw_text = quoted
         .text
         .strip_prefix("[Đã thu hồi] ")
@@ -12963,6 +12966,9 @@ pub fn merge_previews_for_account(
 
 /// Resolve sidebar preview source text, upgrading bare URLs to `[Link] <title>` and cached photo-as-file items to `[Hình ảnh]`.
 pub fn resolve_thread_preview_source(raw_preview: &str, latest_msg: Option<&ChatMessage>) -> String {
+    if crate::e2ee_envelope::is_e2ee_envelope(raw_preview) {
+        return crate::e2ee_envelope::E2EE_PLACEHOLDER.to_string();
+    }
     let trimmed = raw_preview.trim();
     if let Some(msg) = latest_msg {
         let is_bare_url = (trimmed.starts_with("http://") || trimmed.starts_with("https://"))

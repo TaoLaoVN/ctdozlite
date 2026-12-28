@@ -2985,6 +2985,19 @@ pub(super) fn render_message_body(
         );
         return None;
     }
+    if crate::e2ee_envelope::is_e2ee_envelope(trimmed_text) {
+        ui.label(
+            RichText::new(format!(
+                "{} {}",
+                lucide::LOCK,
+                crate::e2ee_envelope::E2EE_PLACEHOLDER
+            ))
+            .color(meta_col)
+            .italics()
+            .size(13.8),
+        );
+        return None;
+    }
     let is_e2ee = msg
         .history_source
         .as_ref()
@@ -5364,13 +5377,17 @@ pub fn compute_video_thumb_size(tw: usize, th: usize, max_text_width: f32) -> (f
 }
 
 /// Round download button over the top-right corner of a photo or video, shown while the
-/// pointer is over `media_rect`. Registered after the media widget so it wins the click.
-/// Returns `true` when it was clicked.
+/// pointer is over `media_rect`, or always while the user is on a touch screen. Registered after
+/// the media widget so it wins the click. Returns `true` when it was clicked.
 fn media_save_overlay(ui: &mut egui::Ui, media_rect: Rect, id: Id) -> bool {
-    if !ui.rect_contains_pointer(media_rect) {
+    let touch = super::touch::touch_mode(ui.ctx());
+    if !touch && !ui.rect_contains_pointer(media_rect) {
         return false;
     }
-    let size = (media_rect.width().min(media_rect.height()) * 0.4).clamp(18.0, 30.0);
+    let max_size = if touch { 36.0 } else { 30.0 };
+    let size = (media_rect.width().min(media_rect.height()) * 0.4)
+        .min(max_size)
+        .max(18.0);
     let btn = Rect::from_min_size(
         Pos2::new(media_rect.right() - size - 6.0, media_rect.top() + 6.0),
         Vec2::splat(size),
@@ -6744,10 +6761,17 @@ fn check_bubble_double_click_reply(
     if !bubble_rect.contains(pos) {
         return false;
     }
+    let touch = super::touch::touch_mode(ui.ctx());
     if ui
         .ctx()
         .plugin_opt::<egui::text_selection::LabelSelectionState>()
-        .is_some_and(|p| p.lock().has_selection())
+        .is_some_and(|p| {
+            let mut state = p.lock();
+            if touch {
+                state.clear_selection();
+            }
+            state.has_selection()
+        })
     {
         return false;
     }
@@ -7097,6 +7121,8 @@ pub(super) fn render_chat_bubble(
         let display_str = if recalled_plain {
             recalled_label_str = format!("{} Tin nhắn đã được thu hồi", lucide::BAN);
             recalled_label_str.clone()
+        } else if crate::e2ee_envelope::is_e2ee_envelope(&msg.text) {
+            format!("{} {}", lucide::LOCK, crate::e2ee_envelope::E2EE_PLACEHOLDER)
         } else if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
             strip_markdown_syntax_for_width(stripped)
         } else {
@@ -7988,6 +8014,9 @@ pub(super) fn bubble_context_menu(
             i.time,
         )
     });
+    let long_press_pos = super::touch::long_press_pos(ui);
+    let pointer_pos = long_press_pos.or(pointer_pos);
+    let secondary_clicked = secondary_clicked || long_press_pos.is_some();
     let in_bubble = pointer_pos.is_some_and(|p| bubble.rect.contains(p));
     let active_menu: Option<(String, Pos2, usize)> = ui.ctx().data(|d| d.get_temp(ctx_menu_key));
     if !secondary_clicked && active_menu.is_none() {
@@ -8179,7 +8208,11 @@ pub(super) fn bubble_context_menu(
                     // dịch"; đang pending → disable; còn lại chọn nguồn
                     // ("Tự động" = heuristic; Latin ngoài en nên chọn tay vì
                     // MyMemory autodetect không đáng tin).
-                    if !vanished && !is_file_or_media_card && !msg.text.trim().is_empty() {
+                    if !vanished
+                        && !is_file_or_media_card
+                        && !msg.text.trim().is_empty()
+                        && !crate::e2ee_envelope::is_e2ee_envelope(&msg.text)
+                    {
                         if msg.translation.is_some() {
                             if menu_item(ui, lucide::GLOBE, "Ẩn bản dịch", pal.text_primary)
                                 .clicked()
@@ -8213,8 +8246,12 @@ pub(super) fn bubble_context_menu(
                                 pal.text_muted,
                             );
                             if resp.clicked() {
-                                action = Some(BubbleAction::TranslateFrom("auto"));
-                                close_menu = true;
+                                if super::touch::touch_mode(ui.ctx()) {
+                                    translate_hovered = true;
+                                } else {
+                                    action = Some(BubbleAction::TranslateFrom("auto"));
+                                    close_menu = true;
+                                }
                             }
                             // Hover opens the source-language flyout beside the menu.
                             if resp.hovered() {
@@ -8653,7 +8690,7 @@ pub(super) fn resolve_quote_view(
     }
 
     // The quote strip is a single-line preview, so line breaks collapse to spaces here.
-    let final_text = sanitize_message_markers(text.as_deref()?)
+    let final_text = sanitize_message_markers(crate::e2ee_envelope::display_text(text.as_deref()?))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -8918,8 +8955,10 @@ pub(super) fn render_hover_reaction_bar(
         return None;
     }
 
-    let bar_w = 119.0_f32;
-    let bar_h = 28.0_f32;
+    let touch = super::touch::touch_mode(ui.ctx());
+    let btn_size = if touch { 36.0_f32 } else { 24.0_f32 };
+    let bar_w = btn_size * 4.0 + 23.0;
+    let bar_h = btn_size + 4.0;
 
     let bounds = ui.clip_rect().intersect(ui.ctx().content_rect());
     let clip_right = bounds.right();
@@ -8996,8 +9035,23 @@ pub(super) fn render_hover_reaction_bar(
         _ => false,
     };
 
+    let (tapped, touch_dismissed) = ui.ctx().input(|i| {
+        (
+            i.pointer.any_click(),
+            i.pointer.is_decidedly_dragging() || (i.pointer.any_pressed() && !in_hover_zone),
+        )
+    });
+    let recently_shown = active_state
+        .as_ref()
+        .is_some_and(|(key, _, seen)| key == &msg_key && frame_now.saturating_sub(*seen) <= 2);
+    let keep_open = if touch {
+        recently_shown && !touch_dismissed
+    } else {
+        in_hover_zone
+    };
+
     let should_show = if active_key.as_deref() == Some(&msg_key) {
-        if in_hover_zone {
+        if keep_open {
             true
         } else {
             ui.ctx().data_mut(|d| {
@@ -9006,7 +9060,7 @@ pub(super) fn render_hover_reaction_bar(
             });
             false
         }
-    } else if in_bubble && !pointer_on_other_bar {
+    } else if in_bubble && !pointer_on_other_bar && (!touch || tapped) {
         ui.ctx()
             .data_mut(|d| d.insert_temp(hover_id, msg_key.clone()));
         true
@@ -9049,7 +9103,7 @@ pub(super) fn render_hover_reaction_bar(
                         ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
 
                         let (h_rect, h_resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
                         if h_resp.hovered() {
                             ui.painter().rect_filled(h_rect, CornerRadius::same(6), pal.bg_hover);
                         }
@@ -9075,14 +9129,14 @@ pub(super) fn render_hover_reaction_bar(
                         }
                         if h_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Thả tim · chuột phải vào tin để chọn cảm xúc khác")
+                            .on_hover_text("Thả tim · chuột phải hoặc nhấn giữ tin để chọn cảm xúc khác")
                             .clicked()
                         {
                             action = Some(BubbleAction::React("❤️"));
                         }
 
                         let (r_rect, r_resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
                         if r_resp.hovered() {
                             ui.painter().rect_filled(r_rect, CornerRadius::same(6), pal.bg_hover);
                         }
@@ -9102,7 +9156,7 @@ pub(super) fn render_hover_reaction_bar(
                         }
 
                         let (f_rect, f_resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
                         if f_resp.hovered() {
                             ui.painter().rect_filled(f_rect, CornerRadius::same(6), pal.bg_hover);
                         }
@@ -9123,7 +9177,7 @@ pub(super) fn render_hover_reaction_bar(
 
                         // 3. More Options (`...` -> crisp vector dots, opens full message menu)
                         let (m_rect, m_resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
                         if m_resp.hovered() {
                             ui.painter().rect_filled(m_rect, CornerRadius::same(6), pal.bg_hover);
                         }

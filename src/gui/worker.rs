@@ -10448,6 +10448,7 @@ pub(crate) async fn fetch_github_latest_release(
         std::env::consts::ARCH,
         include_beta,
     );
+    meta.clear_install_asset();
 
     if meta.expected_sha256.is_none() {
         if let (Some(ref s_url), Some(ref b_name)) = (&meta.sha256sums_url, &meta.asset_name) {

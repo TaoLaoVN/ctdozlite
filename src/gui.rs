@@ -21,6 +21,7 @@ use crate::logger::{self, FindingLevel, LogEntry, ScanFinding};
 use crate::qr::QrLogin;
 use crate::session::Session;
 
+mod ai_digest_ui;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
@@ -35,6 +36,7 @@ mod screenshot_helper;
 mod screenshot_overlay;
 mod stickers;
 mod theme;
+mod touch;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(windows)]
@@ -82,6 +84,7 @@ pub use theme::{
     clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
     render_tray_icon_with_badge, REACTION_LIST,
 };
+pub use touch::{image_viewer_pinch_zoom, map_pinch_steps, LongPressInput, LongPressTracker};
 pub use worker::{execute_edit_commit, EditCommitOutcome, WorkerCmd};
 #[cfg(windows)]
 pub use worker::{
@@ -1998,7 +2001,7 @@ pub enum GuiEvent {
     /// Log script của thread đang mở thay đổi → drawer Scripts refresh.
     ScriptLogsUpdated { thread_id: String },
     /// Kết quả tóm tắt nhóm chạy off-UI-thread (`INV-3`).
-    GroupSummaryReady { message: String },
+    AiDigest(ai_digest_ui::AiDigestEvent),
     /// Danh sách script của thread đã nạp từ SQLite off-UI-thread (`INV-3`).
     ThreadScriptsLoaded {
         thread_id: String,
@@ -3412,7 +3415,7 @@ fn format_incoming_notification_text(
     } else {
         thread_name.to_string()
     };
-    let preview_raw = text_raw.trim();
+    let preview_raw = crate::e2ee_envelope::display_text(text_raw).trim();
     let preview_short = if preview_raw.chars().count() > 96 {
         let s: String = preview_raw.chars().take(96).collect();
         format!("{s}…")
@@ -3826,7 +3829,7 @@ pub struct ZaloGuiApp {
     /// Nhóm đang tính stats async (tránh spawn trùng mỗi frame).
     group_stats_loading: HashSet<String>,
     /// Toast tóm tắt nhóm chờ hiển thị sau khi vẽ xong workspace (tránh borrow ui).
-    group_summary_pending: Option<String>,
+    ai_digest: ai_digest_ui::AiDigestState,
     /// Nhảy tới tin khớp chờ thực hiện sau khi vẽ xong workspace.
     group_jump_pending: Option<(String, String)>,
     /// Scripts per-thread: tab drawer (0 = list, 1 = editor), script đang sửa, draft code.
@@ -4602,7 +4605,7 @@ impl ZaloGuiApp {
             group_note_loading: HashSet::new(),
             group_note_load_error: HashMap::new(),
             group_stats_loading: HashSet::new(),
-            group_summary_pending: None,
+            ai_digest: Default::default(),
             group_jump_pending: None,
             script_tab: 0,
             script_list_cache: HashMap::new(),
@@ -7060,6 +7063,7 @@ impl ZaloGuiApp {
         self.reminder_modal_open = false;
         self.remind_custom_open = false;
         self.folder_modal_open = false;
+        self.ai_digest.close();
         self.update_modal_open = false;
         self.dev_panel_open = false;
         self.image_viewer = None;
@@ -7434,7 +7438,7 @@ impl ZaloGuiApp {
         self.group_note_loading.clear();
         self.group_note_load_error.clear();
         self.group_stats_loading.clear();
-        self.group_summary_pending = None;
+        self.ai_digest.stop_job();
         self.group_jump_pending = None;
         self.saved_items.clear();
         self.scheduled_items.clear();
@@ -8167,7 +8171,7 @@ impl ZaloGuiApp {
                         self.group_note_loading.clear();
                         self.group_note_load_error.clear();
                         self.group_stats_loading.clear();
-                        self.group_summary_pending = None;
+                        self.ai_digest.stop_job();
                         self.group_jump_pending = None;
                         self.clear_map_cache_and_viewer();
                         self.clear_pending_texture_uploads();
@@ -9118,7 +9122,7 @@ impl ZaloGuiApp {
                     self.group_note_loading.clear();
                     self.group_note_load_error.clear();
                     self.group_stats_loading.clear();
-                    self.group_summary_pending = None;
+                    self.ai_digest.stop_job();
                     self.group_jump_pending = None;
                     self.draft_reply_map.clear();
                     self.draft_reply_msgs.clear();
@@ -9236,7 +9240,7 @@ impl ZaloGuiApp {
                     self.group_note_loading.clear();
                     self.group_note_load_error.clear();
                     self.group_stats_loading.clear();
-                    self.group_summary_pending = None;
+                    self.ai_digest.stop_job();
                     self.group_jump_pending = None;
                     self.draft_map.clear();
                     self.draft_reply_map.clear();
@@ -12051,9 +12055,7 @@ impl ZaloGuiApp {
                     }
                     self.doc_preview_errors.insert(msg_id, err);
                 }
-                GuiEvent::GroupSummaryReady { message } => {
-                    self.show_toast(message);
-                }
+                GuiEvent::AiDigest(event) => self.handle_ai_digest_event(event),
                 GuiEvent::ThreadScriptsLoaded {
                     thread_id,
                     scripts,
@@ -13574,7 +13576,7 @@ impl ZaloGuiApp {
                                         .add(upd_pill)
                                         .on_hover_cursor(CursorIcon::PointingHand)
                                         .on_hover_text(format!(
-                                            "Đã có phiên bản v{} trên GitHub Releases — Bấm để xem chi tiết & cập nhật tự động",
+                                            "Đã có phiên bản v{} trên GitHub Releases — Bấm để xem chi tiết",
                                             upd.latest_version
                                         ));
                                     buttons_left_x = r.rect.left() - 8.0;

@@ -58,7 +58,7 @@ pub fn resolve_key(settings_key: &str) -> (String, KeySource) {
 pub fn describe_source(s: KeySource) -> &'static str {
     match s {
         KeySource::Env => "env",
-        KeySource::Keychain => "OS keychain (ctdozlite/llm-api-key)",
+        KeySource::Keychain => "kho mã hoá của máy (ctdozlite/llm-api-key)",
         KeySource::Settings => "app_settings.json (khuyên dời sang keychain)",
         KeySource::None => "chưa có",
     }
@@ -103,19 +103,41 @@ pub fn keychain_clear() -> Result<()> {
     Ok(())
 }
 
+/// Encrypted key file in the data folder (DPAPI on Windows), same vault as the login session.
+#[cfg(not(target_os = "macos"))]
+pub const KEY_FILE: &str = "llm_api_key.vault.json";
+
 #[cfg(not(target_os = "macos"))]
 pub fn keychain_get() -> Result<String> {
-    anyhow::bail!("keychain chỉ hỗ trợ macOS (dùng env CTDOZ_API_KEY)")
+    read_key_file(std::path::Path::new(KEY_FILE))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn keychain_set(_key: &str) -> Result<()> {
-    anyhow::bail!("keychain chỉ hỗ trợ macOS (dùng env CTDOZ_API_KEY)")
+pub fn keychain_set(key: &str) -> Result<()> {
+    write_key_file(std::path::Path::new(KEY_FILE), key)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn keychain_clear() -> Result<()> {
-    anyhow::bail!("keychain chỉ hỗ trợ macOS (dùng env CTDOZ_API_KEY)")
+    std::fs::remove_file(KEY_FILE)
+        .map_err(|e| anyhow::anyhow!("không xoá được API key đã lưu: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_key_file(path: &std::path::Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("chưa lưu API key: {e}"))?;
+    let opened = crate::session_vault::open_session_json(&raw)?;
+    if opened.was_legacy_plaintext {
+        anyhow::bail!("tệp API key không được mã hoá");
+    }
+    Ok(opened.plaintext.trim().to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_key_file(path: &std::path::Path, key: &str) -> Result<()> {
+    let sealed = crate::session_vault::seal_session_json(key.trim().as_bytes())?;
+    crate::data_dir::write_private_atomic(path, &sealed)
 }
 
 pub fn mask(key: &str) -> String {

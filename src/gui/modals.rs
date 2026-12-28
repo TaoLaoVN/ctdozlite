@@ -7489,6 +7489,25 @@ impl ZaloGuiApp {
                                                         });
                                                     ui.add_space(10.0);
                                                 }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (label, vendor) in [
+                                                        ("Claude", "anthropic"),
+                                                        ("OpenAI", "openai"),
+                                                        ("Gemini", "google"),
+                                                        ("DeepSeek", "deepseek"),
+                                                    ] {
+                                                        let Some(v) = crate::llm::vendor_def(vendor) else {
+                                                            continue;
+                                                        };
+                                                        let picked = self.settings.llm_base_url == v.base_url;
+                                                        if ui.selectable_label(picked, label).clicked() && !picked {
+                                                            self.settings.llm_base_url = v.base_url.to_string();
+                                                            self.settings.llm_model.clear();
+                                                            self.ai_digest.models.clear();
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
                                                 ui.label(RichText::new("Base URL (tương thích OpenAI)").color(pal.text_primary).size(12.2));
                                                 ui.add_space(2.0);
                                                 ui.add_sized(
@@ -7502,9 +7521,9 @@ impl ZaloGuiApp {
                                                 ui.add_space(2.0);
                                                 ui.add_sized(
                                                     [card_w, 30.0],
-                                                    egui::TextEdit::singleline(&mut self.settings.llm_api_key)
+                                                    egui::TextEdit::singleline(&mut self.ai_digest.key_draft)
                                                         .vertical_align(Align::Center)
-                                                        .hint_text("sk-... (biến CTDOZ_API_KEY ưu tiên hơn)")
+                                                        .hint_text("Nhập key mới, để trống = giữ key đã lưu")
                                                         .password(true),
                                                 );
                                                 ui.add_space(8.0);
@@ -7514,23 +7533,31 @@ impl ZaloGuiApp {
                                                     [card_w, 30.0],
                                                     egui::TextEdit::singleline(&mut self.settings.llm_model)
                                                         .vertical_align(Align::Center)
-                                                        .hint_text("agnes-2.0-flash — trống = theo opencode.json"),
+                                                        .hint_text("Bấm Kiểm tra kết nối để xem danh sách model"),
                                                 );
+                                                if !self.ai_digest.models.is_empty() {
+                                                    ui.add_space(4.0);
+                                                    egui::ComboBox::from_id_salt("llm_model_pick")
+                                                        .selected_text("Chọn model")
+                                                        .show_ui(ui, |ui| {
+                                                            for m in &self.ai_digest.models {
+                                                                ui.selectable_value(&mut self.settings.llm_model, m.clone(), m);
+                                                            }
+                                                        });
+                                                }
                                                 ui.add_space(10.0);
                                                 ui.horizontal(|ui| {
                                                     if settings_btn_primary(ui, "Lưu", pal).clicked() {
-                                                        self.settings.save();
-                                                        self.show_toast("Đã lưu cấu hình AI");
+                                                        self.save_ai_settings();
                                                     }
-                                                    if settings_btn_secondary(ui, "Kiểm tra kết nối", pal).clicked() {
-                                                        let ep = crate::llm::UnifiedProvider::from_settings(
-                                                            &self.settings.llm_base_url.clone(),
-                                                            &self.settings.llm_api_key.clone(),
-                                                            &self.settings.llm_model.clone(),
-                                                        )
-                                                        .ep;
-                                                        self.llm_test_result = Some(format!("{} · {}", ep.source, ep.model));
-                                                        self.llm_test_pending = true;
+                                                    if settings_btn_secondary(ui, "Kiểm tra kết nối", pal).clicked()
+                                                        && !self.llm_test_pending
+                                                    {
+                                                        self.test_ai_connection();
+                                                    }
+                                                    if settings_btn_secondary(ui, "Mở Trợ lý AI nhóm", pal).clicked() {
+                                                        self.settings_modal_open = false;
+                                                        self.open_ai_digest();
                                                     }
                                                     if let Some(ref r) = self.llm_test_result {
                                                         ui.label(RichText::new(format!("→ {r}")).color(pal.text_secondary).size(11.5));
@@ -7648,7 +7675,7 @@ impl ZaloGuiApp {
                                                                     "Bạn đang sử dụng phiên bản mới nhất".to_string()
                                                                 }
                                                             } else {
-                                                                "Tự động kiểm tra và nhận bản cập nhật mới".to_string()
+                                                                "Tự động báo khi repo chính có bản mới (không tự cài)".to_string()
                                                             };
                                                             let sub_col = if has_update {
                                                                 pal.accent_online
@@ -8676,7 +8703,7 @@ impl ZaloGuiApp {
                                         ));
                                     } else {
                                         meta_parts.push(
-                                            "⚠️ Thiếu mã SHA-256 (không thể tự cập nhật)".to_string(),
+                                            "Bản tự build: chỉ báo, không tự cài".to_string(),
                                         );
                                     }
                                     if !meta_parts.is_empty() {
@@ -14558,6 +14585,22 @@ impl ZaloGuiApp {
             viewer.zoom = new_zoom;
         }
 
+        let pinch = super::touch::pinch_frame(ctx);
+        if let Some(gesture) = pinch
+            .gesture
+            .filter(|g| stage_area_rect.contains(g.center_pos))
+        {
+            let (zoom, pan) = super::touch::image_viewer_pinch_zoom(
+                viewer.zoom,
+                viewer.pan,
+                gesture.center_pos - stage_area_rect.center(),
+                gesture.translation_delta,
+                gesture.zoom_delta,
+            );
+            viewer.zoom = zoom;
+            viewer.pan = pan;
+        }
+
         let (disp_w, disp_h) = image_viewer_display_size(base_w, base_h, viewer.zoom);
 
         // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
@@ -14594,7 +14637,7 @@ impl ZaloGuiApp {
                     );
                     painter.rect_stroke(img_rect, CornerRadius::ZERO, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
 
-                    if bg_resp.dragged_by(egui::PointerButton::Primary) {
+                    if pinch.gesture.is_none() && bg_resp.dragged_by(egui::PointerButton::Primary) {
                         viewer.pan += bg_resp.drag_delta();
                         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
                         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
@@ -14605,14 +14648,14 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    if bg_resp.double_clicked() {
+                    if !pinch.press_was_pinch && bg_resp.double_clicked() {
                         if (viewer.zoom - 1.0).abs() < 0.05 {
                             viewer.zoom = 2.0;
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
                         }
-                    } else if bg_resp.clicked() {
+                    } else if !pinch.press_was_pinch && bg_resp.clicked() {
                         let ptr = bg_resp
                             .interact_pointer_pos()
                             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
@@ -15534,6 +15577,22 @@ impl ZaloGuiApp {
             }
         }
 
+        let pinch = super::touch::pinch_frame(ctx);
+        let pinch_accum_id = Id::new("map_viewer_pinch_accum");
+        if let Some(gesture) = pinch.gesture {
+            let accum = ctx.data(|d| d.get_temp::<f32>(pinch_accum_id).unwrap_or(1.0));
+            let (steps, accum) = super::touch::map_pinch_steps(accum, gesture.zoom_delta);
+            ctx.data_mut(|d| d.insert_temp(pinch_accum_id, accum));
+            viewer.drag_offset = Vec2::ZERO;
+            if steps > 0 {
+                viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+            } else if steps < 0 {
+                viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<f32>(pinch_accum_id));
+        }
+
         let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
         let raw_h = (stage_area_rect.height() - 48.0)
             .clamp(240.0, 512.0)
@@ -15593,7 +15652,7 @@ impl ZaloGuiApp {
                     Rect::from_center_size(bg_rect.center(), Vec2::new(map_w as f32, map_h as f32));
                 let map_painter = ui.painter().with_clip_rect(map_rect);
 
-                if bg_resp.dragged() {
+                if pinch.gesture.is_none() && bg_resp.dragged() {
                     viewer.drag_offset += bg_resp.drag_delta();
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if bg_resp.drag_stopped() && viewer.drag_offset.length_sq() > 1.0 {
@@ -15610,7 +15669,7 @@ impl ZaloGuiApp {
                     viewer.center_lat = new_lat;
                     viewer.center_lon = new_lon;
                     viewer.drag_offset = Vec2::ZERO;
-                } else if bg_resp.clicked() {
+                } else if !pinch.press_was_pinch && bg_resp.clicked() {
                     if let Some(ptr) = bg_resp.interact_pointer_pos() {
                         if !map_rect.contains(ptr) {
                             should_close = true;

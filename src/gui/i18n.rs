@@ -510,8 +510,8 @@ impl UiLang {
 
     pub const fn msg_edited_tooltip(self) -> &'static str {
         self.pick(
-            "Tin này đã được sửa (thu hồi + gửi lại). Mở menu chuột phải → Xem lịch sử sửa.",
-            "This message was edited (recalled and re-sent). Right-click → View edit history.",
+            "Tin này đã được sửa (thu hồi + gửi lại). Chuột phải hoặc nhấn giữ tin → Xem lịch sử sửa.",
+            "This message was edited (recalled and re-sent). Right-click or long-press → View edit history.",
         )
     }
 
