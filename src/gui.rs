@@ -2530,7 +2530,7 @@ pub fn is_newer_semver(remote: &str, current: &str) -> bool {
     crate::updater::is_newer_semver(remote, current)
 }
 
-/// Query GitHub Releases API (`/repos/ctdoteam1110/ctdozlite/releases/latest`) for updates.
+/// Query GitHub Releases API (`/repos/TaoLaoVN/ctdozlite/releases`) for updates.
 pub async fn check_github_release_cli() -> Result<UpdateCheckResult, String> {
     worker::fetch_github_latest_release(AppSettings::read_receive_beta_from_disk()).await
 }

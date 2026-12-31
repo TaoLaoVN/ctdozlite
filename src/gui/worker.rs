@@ -10828,12 +10828,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     }
 }
 
-const GITHUB_REPO: &str = "ctdoteam1110/ctdozlite";
+const GITHUB_REPO: &str = crate::updater::FORK_GITHUB_REPO;
 
 pub(crate) async fn fetch_github_latest_release(
     include_beta: bool,
 ) -> Result<UpdateCheckResult, String> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
+    let effective_include_beta =
+        crate::updater::effective_include_beta(&current_ver, include_beta);
     let client = reqwest::Client::builder()
         .user_agent(format!("ctdozlite/{current_ver}"))
         .timeout(Duration::from_secs(12))
@@ -10855,7 +10857,9 @@ pub(crate) async fn fetch_github_latest_release(
                 if let Ok(arr) = resp.json::<serde_json::Value>().await {
                     return arr
                         .as_array()
-                        .and_then(|a| crate::updater::select_best_github_release(a, include_beta))
+                        .and_then(|a| {
+                            crate::updater::select_best_github_release(a, effective_include_beta)
+                        })
                         .cloned();
                 }
             }
@@ -10880,7 +10884,7 @@ pub(crate) async fn fetch_github_latest_release(
         None
     };
 
-    let mut rel_json = if include_beta {
+    let mut rel_json = if effective_include_beta {
         match fetch_from_list().await {
             Some(v) => Some(v),
             None => fetch_latest().await,
@@ -10918,9 +10922,8 @@ pub(crate) async fn fetch_github_latest_release(
         GITHUB_REPO,
         std::env::consts::OS,
         std::env::consts::ARCH,
-        include_beta,
+        effective_include_beta,
     );
-    meta.clear_install_asset();
 
     if meta.expected_sha256.is_none() {
         if let (Some(ref s_url), Some(ref b_name)) = (&meta.sha256sums_url, &meta.asset_name) {

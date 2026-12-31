@@ -7767,7 +7767,7 @@ impl ZaloGuiApp {
                                                                     "Bạn đang sử dụng phiên bản mới nhất".to_string()
                                                                 }
                                                             } else {
-                                                                "Tự động báo khi repo chính có bản mới (không tự cài)".to_string()
+                                                                "Tự động kiểm tra và cập nhật từ GitHub Releases của bản fork".to_string()
                                                             };
                                                             let sub_col = if has_update {
                                                                 pal.accent_online
@@ -8796,7 +8796,7 @@ impl ZaloGuiApp {
                                         ));
                                     } else {
                                         meta_parts.push(
-                                            "Bản tự build: chỉ báo, không tự cài".to_string(),
+                                            "⚠️ Thiếu mã SHA-256 (không thể tự cập nhật)".to_string(),
                                         );
                                     }
                                     if !meta_parts.is_empty() {

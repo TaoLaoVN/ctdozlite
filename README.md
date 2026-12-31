@@ -13,7 +13,7 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 > [!NOTE]
 > **Đây là bản fork** của [ctdoteam1110/ctdozlite](https://github.com/ctdoteam1110/ctdozlite), có thêm:
-> - **Windows ARM64:** tải tại [Releases của fork](https://github.com/TaoLaoVN/ctdozlite/releases) (bản thử nghiệm, chưa ký số nên SmartScreen có thể cảnh báo).
+> - **Windows ARM64:** tải tại [Releases của fork](https://github.com/TaoLaoVN/ctdozlite/releases) (bản thử nghiệm, chưa ký số nên SmartScreen có thể cảnh báo). Ứng dụng tự kiểm tra và cập nhật trực tiếp theo các bản phát hành của fork này.
 > - **Cảm ứng:** vuốt để cuộn tin nhắn, nhấn giữ để mở menu, zoom ảnh và bản đồ bằng hai ngón. Mới qua kiểm thử tự động, chưa thử trên màn hình thật.
 > - **Tóm tắt nhóm bằng AI:** dùng dịch vụ AI do bạn tự cấu hình, mặc định tắt với mọi nhóm.
 >
