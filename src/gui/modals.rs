@@ -681,6 +681,32 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Returns `true` when the image viewer should request its HD texture.
+///
+/// Independent of thumbnail texture availability or loading state so restoring from the tray
+/// (or evicting the HD texture while the thumbnail remains) always reloads full resolution
+/// without looping while already loading or blocked.
+pub fn image_viewer_should_request_hd(
+    hd_tex_key: Option<&str>,
+    full_url: &str,
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    if full_url.is_empty() {
+        return false;
+    }
+    match hd_tex_key {
+        Some(hk) => {
+            !sticker_textures.contains_key(hk)
+                && !loading_stickers.contains(hk)
+                && crate::gui::can_attempt_sticker_fetch(failed_stickers, hk, now)
+        }
+        None => true,
+    }
+}
+
 /// Zoom change per wheel notch in the image viewer, the same step as the toolbar buttons.
 pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
 
@@ -2693,8 +2719,9 @@ impl ZaloGuiApp {
             }
             if let Some(tid) = jump_to_tid {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.switch_thread_with_draft(idx);
-                    self.unread_counts.remove(&tid);
+                    if self.switch_thread_with_draft(idx) {
+                        self.unread_counts.remove(&tid);
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -4508,6 +4535,7 @@ impl ZaloGuiApp {
                                                         SettingsTab::Privacy => {
                                                             lock_now_requested |=
                                                                 self.render_privacy_app_lock_section(ui, ctx, pal);
+                                                            self.render_privacy_db_encryption_section(ui, ctx, pal);
                                                             ui.add_space(16.0);
                                                             settings_section_header(
                                                                 ui,
@@ -5671,8 +5699,14 @@ impl ZaloGuiApp {
                                                     card_w,
                                                     &self.extension_registry,
                                                     &self.extension_statuses,
-                                                    self.extension_store_index.as_ref(),
-                                                    self.extension_store_loading,
+                                                    super::extension_ui::ExtensionStoreUiState {
+                                                        index: self.extension_store_index.as_ref(),
+                                                        loading: self.extension_store_loading,
+                                                        error: self.extension_store_error.as_deref(),
+                                                        search: &mut self.extension_store_search,
+                                                        category: &mut self.extension_store_category,
+                                                        installing_ids: &self.extension_installing_ids,
+                                                    },
                                                     pal,
                                                 );
                                             });
@@ -5708,6 +5742,7 @@ impl ZaloGuiApp {
                                                         }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::FetchStoreIndex => {
+                                                        self.extension_store_error = None;
                                                         self.extension_store_loading = true;
                                                         let tx = self.extension_store_tx.clone();
                                                         let repaint_ctx = ui.ctx().clone();
@@ -5727,47 +5762,74 @@ impl ZaloGuiApp {
                                                             repaint_ctx.request_repaint();
                                                         });
                                                     }
+                                                    super::extension_ui::ExtensionUiAction::OpenExternalUrl(url) => {
+                                                        if crate::extension_store::is_allowed_store_url(&url) {
+                                                            let _ = open_external_url(&url);
+                                                        }
+                                                    }
                                                     super::extension_ui::ExtensionUiAction::InstallFromStore { entry_id } => {
-                                                        if let Some(entry) = self
+                                                        if self.extension_installing_ids.contains(&entry_id) {
+                                                        } else if let Some(entry) = self
                                                             .extension_store_index
                                                             .as_ref()
                                                             .and_then(|idx| idx.extensions.iter().find(|e| e.id == entry_id))
                                                             .cloned()
                                                         {
-                                                            self.show_toast(format!("⏳ Đang tải tiện ích \"{}\"…", entry.name));
-                                                            let tx = self.extension_install_tx.clone();
-                                                            let repaint_ctx = ui.ctx().clone();
-                                                            std::thread::spawn(move || {
-                                                                let res = tokio::runtime::Builder::new_current_thread()
-                                                                    .enable_all()
-                                                                    .build()
-                                                                    .map_err(|e| format!("{e}"))
-                                                                    .and_then(|rt| {
-                                                                        let client = crate::extension_store::build_cookieless_store_client()?;
-                                                                        let bytes = rt.block_on(
-                                                                            crate::extension_store::fetch_bounded_store_bytes(
-                                                                                &client,
-                                                                                &entry.download_url,
-                                                                                crate::extension_store::MAX_EXTENSION_ARCHIVE_BYTES,
-                                                                            ),
-                                                                        )?;
-                                                                        let ext_dir = crate::data_dir::plugin_extension_dir();
-                                                                        crate::extension_store::install_extension_archive(
-                                                                            &ext_dir,
-                                                                            &entry,
-                                                                            &bytes,
-                                                                        )?;
-                                                                        Ok(entry.name.clone())
-                                                                    });
-                                                                let _ = tx.send(res);
-                                                                repaint_ctx.request_repaint();
-                                                            });
+                                                            if !crate::extension_store::app_version_satisfies_min(
+                                                                env!("CARGO_PKG_VERSION"),
+                                                                &entry.min_app_version,
+                                                            ) {
+                                                                self.show_toast(format!(
+                                                                    "Tiện ích \"{}\" yêu cầu ctdozlite v{}+",
+                                                                    entry.name, entry.min_app_version
+                                                                ));
+                                                            } else if let Some((download_url, _)) =
+                                                                entry.resolve_package_for_current_platform()
+                                                            {
+                                                                let download_url = download_url.to_string();
+                                                                self.extension_installing_ids.insert(entry_id.clone());
+                                                                self.show_toast(format!("⏳ Đang tải tiện ích \"{}\"…", entry.name));
+                                                                let tx = self.extension_install_tx.clone();
+                                                                let repaint_ctx = ui.ctx().clone();
+                                                                std::thread::spawn(move || {
+                                                                    let res = tokio::runtime::Builder::new_current_thread()
+                                                                        .enable_all()
+                                                                        .build()
+                                                                        .map_err(|e| format!("{e}"))
+                                                                        .and_then(|rt| {
+                                                                            let client = crate::extension_store::build_cookieless_store_client()?;
+                                                                            let bytes = rt.block_on(
+                                                                                crate::extension_store::fetch_bounded_store_bytes(
+                                                                                    &client,
+                                                                                    &download_url,
+                                                                                    crate::extension_store::MAX_EXTENSION_ARCHIVE_BYTES,
+                                                                                ),
+                                                                            )?;
+                                                                            let ext_dir = crate::data_dir::plugin_extension_dir();
+                                                                            crate::extension_store::install_extension_archive(
+                                                                                &ext_dir,
+                                                                                &entry,
+                                                                                &bytes,
+                                                                            )?;
+                                                                            Ok(entry.name.clone())
+                                                                        });
+                                                                    let _ = tx.send((entry_id, res));
+                                                                    repaint_ctx.request_repaint();
+                                                                });
+                                                            } else {
+                                                                self.show_toast(format!(
+                                                                    "Tiện ích \"{}\" chưa có gói cho nền tảng {}",
+                                                                    entry.name,
+                                                                    crate::extension_store::current_platform_key()
+                                                                ));
+                                                            }
                                                         }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::RequestConsent { ext_id } => {
                                                         self.extension_consent_pending = Some(ext_id);
                                                     }
                                                     super::extension_ui::ExtensionUiAction::ToggleEnable { ext_id, enable } => {
+                                                        let mut should_save = true;
                                                         if enable {
                                                             if let Some(ext) = self
                                                                 .extension_registry
@@ -5781,29 +5843,37 @@ impl ZaloGuiApp {
                                                                 ext.needs_reconsent = false;
                                                             }
                                                         } else {
-                                                            self.extension_state.disable(&ext_id);
-                                                            if let Some(host) = &self.extension_host {
-                                                                host.stop_extension(&ext_id);
+                                                            let block_disable = !self.prepare_disable_board_games(&ext_id);
+                                                            if block_disable {
+                                                                should_save = false;
                                                             }
-                                                            if self
-                                                                .extension_active_tab
-                                                                .as_ref()
-                                                                .is_some_and(|(eid, _)| eid == &ext_id)
-                                                            {
-                                                                self.extension_active_tab = None;
-                                                            }
-                                                            if let Some(ext) = self
-                                                                .extension_registry
-                                                                .extensions
-                                                                .iter_mut()
-                                                                .find(|e| e.manifest.id == ext_id)
-                                                            {
-                                                                ext.enabled = false;
+                                                            if !block_disable {
+                                                                self.extension_state.disable(&ext_id);
+                                                                if let Some(host) = &self.extension_host {
+                                                                    host.stop_extension(&ext_id);
+                                                                }
+                                                                if self
+                                                                    .extension_active_tab
+                                                                    .as_ref()
+                                                                    .is_some_and(|(eid, _)| eid == &ext_id)
+                                                                {
+                                                                    self.extension_active_tab = None;
+                                                                }
+                                                                if let Some(ext) = self
+                                                                    .extension_registry
+                                                                    .extensions
+                                                                    .iter_mut()
+                                                                    .find(|e| e.manifest.id == ext_id)
+                                                                {
+                                                                    ext.enabled = false;
+                                                                }
                                                             }
                                                         }
-                                                        let _ = self.extension_state.save(
-                                                            std::path::Path::new("extensions_state.json"),
-                                                        );
+                                                        if should_save {
+                                                            let _ = self.extension_state.save(
+                                                                std::path::Path::new("extensions_state.json"),
+                                                            );
+                                                        }
                                                     }
                                                     super::extension_ui::ExtensionUiAction::RestartSidecar { ext_id } => {
                                                         if let Some(host) = &self.extension_host {
@@ -6878,6 +6948,28 @@ impl ZaloGuiApp {
                                                 {
                                                     let enabled = self.settings.split_priority_inbox;
                                                     self.on_split_priority_inbox_toggled(enabled, !enabled);
+                                                }
+                                                settings_row_divider(ui, card_w, pal);
+                                                if settings_toggle_row(
+                                                    ui,
+                                                    card_w,
+                                                    lang.pick(
+                                                        "Hiện tìm kiếm gần đây khi bấm vào ô tìm kiếm",
+                                                        "Show recent searches when focusing search",
+                                                    ),
+                                                    Some(lang.pick(
+                                                        "Tạm ẩn danh sách hội thoại để hiện liên hệ và từ khóa vừa tìm giống Zalo PC",
+                                                        "Temporarily show recent searched contacts and keywords like Zalo PC",
+                                                    )),
+                                                    &mut self.settings.show_recent_searches_on_focus,
+                                                    pal,
+                                                )
+                                                .changed()
+                                                {
+                                                    if !self.settings.show_recent_searches_on_focus {
+                                                        self.sidebar_search_mode = false;
+                                                    }
+                                                    self.settings.save();
                                                 }
                                             });
                                             ui.add_space(16.0);
@@ -8484,22 +8576,23 @@ impl ZaloGuiApp {
                                     .iter()
                                     .position(|t| t.id == thread_id)
                                     .unwrap_or(idx);
-                                if self.selected_thread_index != resolved_idx {
-                                    self.switch_thread_with_draft(resolved_idx);
-                                }
-                                self.unread_counts.remove(&thread_id);
-                                self.reaction_unread_counts.remove(&thread_id);
-                                if let Some(t) = self.threads.get_mut(resolved_idx) {
-                                    if (is_group || t.name.contains("Cloud của tôi"))
-                                        && t.messages.is_empty()
-                                    {
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                                group_id: thread_id,
-                                                is_group,
-                                                have: 0,
-                                                user_initiated: false,
-                                            });
+                                let opened = self.selected_thread_index == resolved_idx
+                                    || self.switch_thread_with_draft(resolved_idx);
+                                if opened {
+                                    self.unread_counts.remove(&thread_id);
+                                    self.reaction_unread_counts.remove(&thread_id);
+                                    if let Some(t) = self.threads.get_mut(resolved_idx) {
+                                        if (is_group || t.name.contains("Cloud của tôi"))
+                                            && t.messages.is_empty()
+                                        {
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                                    group_id: thread_id,
+                                                    is_group,
+                                                    have: 0,
+                                                    user_initiated: false,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -10023,6 +10116,252 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Confirmation dialog shown before unpinning a message in a 1-1 or group chat (#434).
+    pub(super) fn render_unpin_confirm_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        #[derive(Clone, Copy)]
+        enum UnpinConfirmChoice {
+            Confirm,
+            Cancel,
+        }
+
+        let card_rect_id = Id::new("unpin_confirm_modal_card_rect");
+        let opened_frame_id = Id::new("unpin_confirm_modal_opened_frame");
+        if self.pending_unpin_confirm.is_none() {
+            ctx.data_mut(|d| {
+                d.remove::<Rect>(card_rect_id);
+                d.remove::<u64>(opened_frame_id);
+            });
+            return;
+        }
+
+        let current_frame = ctx.cumulative_frame_nr();
+        let opened_frame = ctx.data_mut(|d| {
+            if let Some(f) = d.get_temp::<u64>(opened_frame_id) {
+                f
+            } else {
+                d.insert_temp(opened_frame_id, current_frame);
+                current_frame
+            }
+        });
+
+        let mut choice: Option<UnpinConfirmChoice> = None;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(UnpinConfirmChoice::Cancel);
+        }
+
+        let Some(ref pending) = self.pending_unpin_confirm else {
+            return;
+        };
+        let preview_text = truncate_chars(&pending.preview, 140).into_owned();
+        let subtitle = if pending.is_group {
+            "Tin nhắn sẽ bị gỡ khỏi bảng ghim của nhóm cho mọi thành viên."
+        } else {
+            "Tin nhắn sẽ bị gỡ khỏi danh sách ghim của cuộc trò chuyện này."
+        };
+
+        let screen = ctx.content_rect();
+        let card_w = (screen.width() - 32.0).max(280.0).min(420.0);
+        let last_card_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
+
+        egui::Area::new(Id::new("unpin_confirm_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(145),
+                );
+                if current_frame > opened_frame && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if last_card_rect.is_some_and(|r| !r.contains(pos)) {
+                            choice = Some(UnpinConfirmChoice::Cancel);
+                        }
+                    }
+                }
+            });
+
+        let card_resp = egui::Area::new(Id::new("unpin_confirm_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(95),
+                    })
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 36.0).max(220.0));
+                        let inner_w = ui.available_width();
+
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(8),
+                                pal.soft_tint(pal.danger),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                lucide::PIN,
+                                15.0,
+                                pal.danger,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new("Bỏ ghim tin nhắn?")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(subtitle)
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (x_rect, x_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    if x_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            x_rect,
+                                            CornerRadius::same(8),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        x_rect.center(),
+                                        lucide::X,
+                                        15.0,
+                                        pal.text_secondary,
+                                    );
+                                    if x_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        choice = Some(UnpinConfirmChoice::Cancel);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .fill(pal.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(160.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(preview_text)
+                                            .size(12.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        ui.add_space(14.0);
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if settings_btn_danger(ui, "Bỏ ghim", pal).clicked() {
+                                    choice = Some(UnpinConfirmChoice::Confirm);
+                                }
+                                if settings_btn_secondary(ui, "Hủy", pal).clicked() {
+                                    choice = Some(UnpinConfirmChoice::Cancel);
+                                }
+                            },
+                        );
+                    });
+            });
+        ctx.data_mut(|d| d.insert_temp(card_rect_id, card_resp.response.rect));
+
+        if let Some(selected) = choice {
+            match selected {
+                UnpinConfirmChoice::Cancel => {
+                    self.pending_unpin_confirm = None;
+                }
+                UnpinConfirmChoice::Confirm => {
+                    if let Some(pending) = self.pending_unpin_confirm.take() {
+                        let mut unpin_msg = pending.msg;
+                        let mut delta = None;
+                        if let Some(t) =
+                            self.threads.iter_mut().find(|t| t.id == pending.thread_id)
+                        {
+                            let updated = t
+                                .messages
+                                .iter_mut()
+                                .find(|real| {
+                                    (!unpin_msg.id.is_empty() && real.id == unpin_msg.id)
+                                        || (!unpin_msg.client_message_id.is_empty()
+                                            && real.client_message_id
+                                                == unpin_msg.client_message_id)
+                                        || (!pending.topic_id.is_empty()
+                                            && real.board_topic_id == pending.topic_id)
+                                })
+                                .map(|real| {
+                                    real.is_pinned = false;
+                                    real.clone()
+                                });
+                            if let Some(u) = updated {
+                                unpin_msg = u.clone();
+                                delta = Some(t.delta_clone(vec![u]));
+                            }
+                        }
+                        if let Some(list) =
+                            self.board_pins_by_thread.get_mut(&pending.thread_id)
+                        {
+                            list.retain(|topic| {
+                                !((!pending.topic_id.is_empty() && topic.id == pending.topic_id)
+                                    || (!unpin_msg.id.is_empty()
+                                        && topic.msg_ids.iter().any(|id| id == &unpin_msg.id)))
+                            });
+                        }
+                        self.status_msg = "Đang bỏ ghim tin nhắn…".into();
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::PinMessage {
+                                epoch: self.active_account_epoch,
+                                thread_id: pending.thread_id,
+                                is_group: pending.is_group,
+                                msg: unpin_msg,
+                                pin: false,
+                                topic_id: pending.topic_id,
+                            });
+                        }
+                        if let Some(d) = delta {
+                            self.persist_message_delta_async(vec![d]);
+                        }
+                        self.persist_threads_async();
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn render_excel_paste_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         #[derive(Clone, Copy)]
         enum ExcelPasteChoice {
@@ -10471,8 +10810,7 @@ impl ZaloGuiApp {
                 self.show_toast("Đã lưu ghi chú");
             }
         }
-        if let Some((idx, mid)) = jump_to {
-            self.switch_thread_with_draft(idx);
+        if let Some((idx, mid)) = jump_to.filter(|(idx, _)| self.switch_thread_with_draft(*idx)) {
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
@@ -14420,6 +14758,27 @@ impl ZaloGuiApp {
                 let char_start = self.input_message.chars().count();
                 self.input_message.push_str(&tag);
                 self.composer_prev_text = self.input_message.clone();
+                // Keep the caret after the appended tag instead of at its old
+                // index (in front of the tag name). Target the thread that
+                // owns the modified draft (the selected thread): `sheet` may
+                // still reference the previous thread if the user switched
+                // threads while it was open (e.g. via a Windows notification).
+                let composer_tid = self
+                    .threads
+                    .get(self.selected_thread_index)
+                    .map(|t| t.id.clone())
+                    .filter(|tid| !tid.trim().is_empty())
+                    .unwrap_or_else(|| sheet.thread_id.clone());
+                if !composer_tid.is_empty() {
+                    let composer_id = Id::new(("chat_composer_input", composer_tid));
+                    if let Some(mut st) = egui::TextEdit::load_state(ctx, composer_id) {
+                        let end_char = self.input_message.chars().count();
+                        let cc = egui::text::CCursor::new(end_char);
+                        st.cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+                        st.store(ctx, composer_id);
+                    }
+                }
                 if !sheet.uid.trim().is_empty() {
                     self.composer_mentions.push(crate::chat::ComposerMention {
                         uid: sheet.uid.clone(),
@@ -14448,6 +14807,9 @@ impl ZaloGuiApp {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
             }
+            let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+            self.sticker_textures.remove(&preview_key);
+            self.texture_lru.remove(&preview_key);
             self.image_viewer = None;
             return;
         }
@@ -14542,10 +14904,50 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
 
+        if image_viewer_should_request_hd(
+            viewer.hd_tex_key.as_deref(),
+            &viewer.full_url,
+            &self.sticker_textures,
+            &self.loading_stickers,
+            &self.failed_stickers,
+            crate::clock::monotonic_now(),
+        ) {
+            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+        }
+        if !self.sticker_textures.contains_key(&viewer.tex_key) {
+            if let Some(thumb_url) = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                .map(|g| g.thumb_url.as_str())
+            {
+                self.request_sticker_image(viewer.tex_key.clone(), thumb_url.to_string());
+            }
+        }
+
+        // Without an HD file (expired link, unsupported host) show the saved preview at full
+        // size: the chat texture is only as large as the bubble.
+        let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+        let hd_failed = viewer
+            .hd_tex_key
+            .as_ref()
+            .is_none_or(|hk| self.failed_stickers.contains_key(hk));
+        if hd_failed {
+            // Image files are not part of the gallery, so their thumbnail URL is unknown here.
+            let url = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                .map_or(crate::gui::SAVED_PREVIEW_URL, |g| g.thumb_url.as_str())
+                .to_string();
+            self.request_sticker_image(preview_key.clone(), url);
+        }
         let active_tex = if let Some(tex) = viewer
             .hd_tex_key
             .as_ref()
-            .and_then(|hk| self.sticker_textures.get(hk).map(|t| (hk.as_str(), t)))
+            .into_iter()
+            .chain(std::iter::once(&preview_key))
+            .find_map(|key| self.sticker_textures.get(key).map(|t| (key.as_str(), t)))
         {
             crate::gui::mark_texture_used(tex.0);
             Some(tex.1.clone())
@@ -14709,30 +15111,39 @@ impl ZaloGuiApp {
                         );
                         if retry_resp.clicked() {
                             self.failed_stickers.remove(&viewer.tex_key);
+                            self.failed_sticker_deadlines.remove(&viewer.tex_key);
                             self.loading_stickers.remove(&viewer.tex_key);
+                            self.failed_stickers.remove(&preview_key);
+                            self.failed_sticker_deadlines.remove(&preview_key);
+                            self.loading_stickers.remove(&preview_key);
                             if let Some(hk) = viewer.hd_tex_key.take() {
                                 self.failed_stickers.remove(&hk);
+                                self.failed_sticker_deadlines.remove(&hk);
                                 self.loading_stickers.remove(&hk);
                             }
-                            if let Some(g) = viewer
+                            let matching_thumb_url = viewer
                                 .gallery
                                 .get(viewer.gallery_index)
-                                .filter(|g| !g.thumb_url.is_empty())
-                            {
-                                self.request_sticker_image(
+                                .filter(|g| g.tex_key == viewer.tex_key && !g.thumb_url.is_empty())
+                                .map(|g| g.thumb_url.clone());
+                            if let Some(ref thumb_url) = matching_thumb_url {
+                                self.request_sticker_image_retry(
                                     viewer.tex_key.clone(),
-                                    g.thumb_url.clone(),
+                                    thumb_url.clone(),
                                 );
                             }
-                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+                            viewer.hd_tex_key =
+                                self.request_hd_texture_with_retry(&viewer.full_url, true);
+                            if viewer.hd_tex_key.is_none() {
+                                let preview_url = matching_thumb_url
+                                    .unwrap_or_else(|| crate::gui::SAVED_PREVIEW_URL.to_string());
+                                self.request_sticker_image_retry(
+                                    preview_key.clone(),
+                                    preview_url,
+                                );
+                            }
                         }
                     } else {
-                        if viewer.hd_tex_key.is_none()
-                            && !viewer.full_url.is_empty()
-                            && !self.loading_stickers.contains(&viewer.tex_key)
-                        {
-                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
-                        }
                         painter.text(
                             img_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -15145,6 +15556,9 @@ impl ZaloGuiApp {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
             }
+            let preview_key = crate::gui::viewer_preview_key(&viewer.tex_key);
+            self.sticker_textures.remove(&preview_key);
+            self.texture_lru.remove(&preview_key);
             self.image_viewer = None;
         } else {
             self.image_viewer = Some(viewer);
@@ -15549,7 +15963,8 @@ impl ZaloGuiApp {
 
         let screen_rect = ctx.content_rect();
         let viewer_top = (screen_rect.top() + 32.0).min(screen_rect.bottom());
-        let toolbar_h = 46.0_f32;
+        let toolbar_h = 54.0_f32;
+        let dock_reserve = 72.0_f32;
         let toolbar_rect = Rect::from_min_max(
             Pos2::new(screen_rect.left(), viewer_top),
             Pos2::new(
@@ -15562,6 +15977,8 @@ impl ZaloGuiApp {
             screen_rect.max,
         );
         let mut should_close = false;
+        let mut trigger_retry = false;
+        let mut copied_coords = false;
 
         let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.1 {
@@ -15593,12 +16010,12 @@ impl ZaloGuiApp {
             ctx.data_mut(|d| d.remove::<f32>(pinch_accum_id));
         }
 
-        let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
-        let raw_h = (stage_area_rect.height() - 48.0)
-            .clamp(240.0, 512.0)
+        let raw_w = (stage_area_rect.width() - 64.0).clamp(320.0, 896.0).round() as u32;
+        let raw_h = (stage_area_rect.height() - dock_reserve - 40.0)
+            .clamp(224.0, 544.0)
             .round() as u32;
-        let map_w = ((raw_w / 32) * 32).clamp(320, 768);
-        let map_h = ((raw_h / 32) * 32).clamp(224, 512);
+        let map_w = ((raw_w / 32) * 32).clamp(320, 896);
+        let map_h = ((raw_h / 32) * 32).clamp(224, 544);
         let tex_key = crate::location::map_preview_cache_key(
             viewer.center_lat,
             viewer.center_lon,
@@ -15632,6 +16049,32 @@ impl ZaloGuiApp {
         let active_tex = self.map_textures.get(&tex_key).cloned();
         let failed_err = self.failed_maps.get(&tex_key).cloned();
         let coords_text = crate::location::format_coords(viewer.lat, viewer.lon);
+        let heading = viewer
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Bản đồ vị trí")
+            .to_string();
+        let mut meta_parts = vec![coords_text.clone()];
+        if let Some(addr) = viewer
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta_parts.push(addr.to_string());
+        }
+        if !viewer.sender.is_empty() {
+            let by = if viewer.time.is_empty() {
+                viewer.sender.clone()
+            } else {
+                format!("{} · {}", viewer.sender, viewer.time)
+            };
+            meta_parts.push(by);
+        }
+        let meta_line = meta_parts.join(" · ");
+        let full_tooltip = format!("{heading}\n{meta_line}");
 
         egui::Area::new(Id::new("map_viewer_backdrop"))
             .order(egui::Order::Foreground)
@@ -15648,8 +16091,10 @@ impl ZaloGuiApp {
                 };
                 painter.rect_filled(bg_rect, CornerRadius::ZERO, bg_col);
 
+                let map_area_h = (bg_rect.height() - dock_reserve).max(map_h as f32 + 16.0);
+                let map_center = Pos2::new(bg_rect.center().x, bg_rect.top() + map_area_h * 0.5);
                 let map_rect =
-                    Rect::from_center_size(bg_rect.center(), Vec2::new(map_w as f32, map_h as f32));
+                    Rect::from_center_size(map_center, Vec2::new(map_w as f32, map_h as f32));
                 let map_painter = ui.painter().with_clip_rect(map_rect);
 
                 if pinch.gesture.is_none() && bg_resp.dragged() {
@@ -15692,25 +16137,43 @@ impl ZaloGuiApp {
                     );
                 } else {
                     messages::paint_map_fallback_grid(&map_painter, map_rect, pal.is_dark);
-                    let status_text = failed_err.as_deref().unwrap_or("Đang tải bản đồ chi tiết…");
+                    let status_text = failed_err
+                        .as_deref()
+                        .map(|err| format!("{err} · bấm để thử lại"))
+                        .unwrap_or_else(|| "Đang tải bản đồ chi tiết…".to_string());
                     let galley = ui.fonts_mut(|f| {
                         f.layout_no_wrap(
-                            status_text.to_string(),
-                            FontId::proportional(13.0),
+                            status_text,
+                            FontId::proportional(12.5),
                             Color32::WHITE,
                         )
                     });
                     let badge_rect = Rect::from_center_size(
-                        Pos2::new(map_rect.center().x, map_rect.bottom() - 28.0),
-                        galley.size() + Vec2::new(20.0, 10.0),
+                        Pos2::new(map_rect.center().x, map_rect.bottom() - 32.0),
+                        galley.size() + Vec2::new(22.0, 12.0),
                     );
-                    map_painter.rect_filled(
-                        badge_rect,
-                        CornerRadius::same(12),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 200),
-                    );
+                    if failed_err.is_some() {
+                        let badge_resp = ui
+                            .interact(badge_rect, Id::new("map_viewer_retry_badge"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let badge_bg = if badge_resp.hovered() {
+                            pal.primary
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 215)
+                        };
+                        map_painter.rect_filled(badge_rect, CornerRadius::same(14), badge_bg);
+                        if badge_resp.clicked() {
+                            trigger_retry = true;
+                        }
+                    } else {
+                        map_painter.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(14),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+                        );
+                    }
                     map_painter.galley(
-                        badge_rect.min + Vec2::new(10.0, 5.0),
+                        badge_rect.min + Vec2::new(11.0, 6.0),
                         galley,
                         Color32::WHITE,
                     );
@@ -15739,7 +16202,7 @@ impl ZaloGuiApp {
 
                 let attr_galley = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        "© OpenStreetMap contributors".to_string(),
+                        "© OpenStreetMap · © CARTO".to_string(),
                         FontId::proportional(10.5),
                         Color32::from_rgb(30, 41, 59),
                     )
@@ -15772,124 +16235,306 @@ impl ZaloGuiApp {
             });
 
         egui::Area::new(Id::new("map_viewer_toolbar"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .constrain(false)
             .fixed_pos(toolbar_rect.min)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
-                    .inner_margin(Margin::symmetric(14, 6))
+                    .fill(pal.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(16, 7))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(toolbar_rect.width(), toolbar_h - 12.0));
-                        ui.horizontal(|ui| {
-                            let heading = viewer
-                                .title
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("Bản đồ vị trí");
-                            ui.label(
-                                RichText::new(format!("{} {heading}", lucide::PIN))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            let mut meta_parts =
-                                vec![format!("({coords_text}) · z{}", viewer.zoom)];
-                            if let Some(addr) = viewer
-                                .address
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                meta_parts.push(addr.to_string());
-                            }
-                            if !viewer.sender.is_empty() {
-                                let by = if viewer.time.is_empty() {
-                                    viewer.sender.clone()
-                                } else {
-                                    format!("{} · {}", viewer.sender, viewer.time)
-                                };
-                                meta_parts.push(by);
-                            }
-                            ui.label(
-                                RichText::new(meta_parts.join(" · "))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(186, 200, 220)),
+                        let inner_w = (toolbar_rect.width() - 32.0).max(200.0);
+                        let inner_h = (toolbar_h - 14.0).max(32.0);
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                        let copy_compact = inner_w < 640.0;
+                        let copy_w = if copy_compact { 84.0_f32 } else { 138.0_f32 };
+                        let close_w = 78.0_f32;
+                        let right_w = copy_w + close_w + 16.0;
+                        let left_w = (inner_w - right_w - 12.0).max(100.0);
+
+                        ui.horizontal_centered(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, inner_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.max_rect());
+                                    let (badge_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        badge_r,
+                                        CornerRadius::same(6),
+                                        pal.bg_elevated,
+                                    );
+                                    draw_lucide_icon(
+                                        ui.painter(),
+                                        badge_r.center(),
+                                        lucide::PIN,
+                                        15.0,
+                                        pal.primary_hover,
+                                    );
+                                    ui.add_space(6.0);
+                                    let text_w = (left_w - 38.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_w, inner_h),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_max_width(text_w);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&heading)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&full_tooltip);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&meta_line)
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&full_tooltip);
+                                        },
+                                    );
+                                },
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button(format!("{} Đóng", lucide::X)).clicked() {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let close_btn = egui::Button::new(
+                                    RichText::new(format!("{} Đóng", lucide::X))
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(close_w, 30.0));
+                                if ui
+                                    .add(close_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Đóng bản đồ (Esc)")
+                                    .clicked()
+                                {
                                     should_close = true;
                                 }
+
+                                let copy_label = if copy_compact {
+                                    format!("{} Tọa độ", lucide::COPY)
+                                } else {
+                                    format!("{} Sao chép tọa độ", lucide::COPY)
+                                };
+                                let copy_btn = egui::Button::new(
+                                    RichText::new(copy_label)
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(copy_w, 30.0));
                                 if ui
-                                    .button(format!("{} Sao chép tọa độ", lucide::COPY))
+                                    .add(copy_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Sao chép {coords_text}"))
                                     .clicked()
                                 {
-                                    ctx.copy_text(coords_text.clone());
-                                    self.show_toast("Đã sao chép tọa độ".to_string());
-                                }
-                                if ui
-                                    .button(format!("{} OpenStreetMap", lucide::GLOBE))
-                                    .clicked()
-                                {
-                                    let _ =
-                                        messages::open_external_url(&crate::location::osm_web_url(
-                                            viewer.lat,
-                                            viewer.lon,
-                                            viewer.zoom,
-                                        ));
-                                }
-                                if ui
-                                    .button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
-                                    .clicked()
-                                {
-                                    let _ = messages::open_external_url(
-                                        &crate::location::google_maps_url(viewer.lat, viewer.lon),
-                                    );
-                                }
-                                if ui.button(format!("{} Về ghim", lucide::PIN)).clicked() {
-                                    viewer.center_lat = viewer.lat;
-                                    viewer.center_lon = viewer.lon;
-                                    viewer.drag_offset = Vec2::ZERO;
-                                }
-                                if failed_err.is_some()
-                                    && ui.button(format!("{} Thử lại", lucide::REFRESH)).clicked()
-                                {
-                                    self.failed_maps.remove(&tex_key);
-                                    if self.loading_maps.insert(tex_key.clone()) {
-                                        let sent = WORKER_TX.get().is_some_and(|tx| {
-                                            tx.send(WorkerCmd::FetchMapPreview {
-                                                key: tex_key.clone(),
-                                                lat: viewer.center_lat,
-                                                lon: viewer.center_lon,
-                                                zoom: viewer.zoom,
-                                                width: map_w,
-                                                height: map_h,
-                                            })
-                                            .is_ok()
-                                        });
-                                        if !sent {
-                                            self.loading_maps.remove(&tex_key);
-                                            self.failed_maps.insert(
-                                                tex_key.clone(),
-                                                "Kết nối nền không khả dụng".to_string(),
-                                            );
-                                        }
-                                    }
-                                }
-                                if ui.button(lucide::PLUS).on_hover_text("Phóng to").clicked() {
-                                    viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
-                                    viewer.drag_offset = Vec2::ZERO;
-                                }
-                                if ui.button(lucide::MINUS).on_hover_text("Thu nhỏ").clicked() {
-                                    viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
-                                    viewer.drag_offset = Vec2::ZERO;
+                                    copied_coords = true;
                                 }
                             });
                         });
                     });
             });
+
+        egui::Area::new(Id::new("map_viewer_dock"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                let dock_fill = if pal.is_dark {
+                    Color32::from_rgba_unmultiplied(24, 28, 36, 242)
+                } else {
+                    pal.bg_sidebar
+                };
+                egui::Frame::NONE
+                    .fill(dock_fill)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let zoom_out = egui::Button::new(
+                                RichText::new(lucide::MINUS)
+                                    .size(13.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(zoom_out)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Thu nhỏ")
+                                .clicked()
+                            {
+                                viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            ui.label(
+                                RichText::new(format!("z{}", viewer.zoom))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(pal.text_secondary),
+                            );
+
+                            let zoom_in = egui::Button::new(
+                                RichText::new(lucide::PLUS)
+                                    .size(13.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0));
+                            if ui
+                                .add(zoom_in)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Phóng to")
+                                .clicked()
+                            {
+                                viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r, CornerRadius::ZERO, pal.border);
+
+                            let pin_btn = egui::Button::new(
+                                RichText::new(format!("{} Về ghim", lucide::PIN))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(pin_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                viewer.center_lat = viewer.lat;
+                                viewer.center_lon = viewer.lon;
+                                viewer.drag_offset = Vec2::ZERO;
+                            }
+
+                            if failed_err.is_some() {
+                                let retry_btn = egui::Button::new(
+                                    RichText::new(format!("{} Thử lại", lucide::REFRESH))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal.primary_fg),
+                                )
+                                .fill(pal.primary)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::new(0.0, 28.0));
+                                if ui
+                                    .add(retry_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    trigger_retry = true;
+                                }
+                            }
+
+                            let (sep_r2, _) =
+                                ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                            ui.painter().rect_filled(sep_r2, CornerRadius::ZERO, pal.border);
+
+                            let gmaps_btn = egui::Button::new(
+                                RichText::new(format!("{} Google Maps", lucide::EXTERNAL_LINK))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(gmaps_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let _ = messages::open_external_url(
+                                    &crate::location::google_maps_url(viewer.lat, viewer.lon),
+                                );
+                            }
+
+                            let osm_btn = egui::Button::new(
+                                RichText::new(format!("{} OSM", lucide::GLOBE))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui
+                                .add(osm_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Mở trên OpenStreetMap")
+                                .clicked()
+                            {
+                                let _ =
+                                    messages::open_external_url(&crate::location::osm_web_url(
+                                        viewer.lat,
+                                        viewer.lon,
+                                        viewer.zoom,
+                                    ));
+                            }
+                        });
+                    });
+            });
+
+        if copied_coords {
+            ctx.copy_text(coords_text.clone());
+            self.show_toast("Đã sao chép tọa độ".to_string());
+        }
+
+        if trigger_retry {
+            self.failed_maps.remove(&tex_key);
+            if self.loading_maps.insert(tex_key.clone()) {
+                let sent = WORKER_TX.get().is_some_and(|tx| {
+                    tx.send(WorkerCmd::FetchMapPreview {
+                        key: tex_key.clone(),
+                        lat: viewer.center_lat,
+                        lon: viewer.center_lon,
+                        zoom: viewer.zoom,
+                        width: map_w,
+                        height: map_h,
+                    })
+                    .is_ok()
+                });
+                if !sent {
+                    self.loading_maps.remove(&tex_key);
+                    self.failed_maps
+                        .insert(tex_key.clone(), "Kết nối nền không khả dụng".to_string());
+                }
+            }
+        }
 
         if should_close {
             self.map_viewer = None;
@@ -16732,11 +17377,8 @@ impl ZaloGuiApp {
 
                 ui.add_space(12.0);
 
-                let active_row_bg = if pal.is_dark {
-                    Color32::from_rgb(28, 56, 98) // Solid dark Zalo blue highlight (like Zalo PC screenshot)
-                } else {
-                    Color32::from_rgb(229, 241, 255)
-                };
+                let (active_row_bg, active_row_border, active_icon_fg, active_label_fg) =
+                    pal.contacts_active_nav_colors();
 
                 for (tab, icon, label) in [
                     (ContactsSubTab::Friends, lucide::USER, "Danh sách bạn bè"),
@@ -16762,6 +17404,18 @@ impl ZaloGuiApp {
                     if active {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), active_row_bg);
+                        ui.painter().rect_stroke(
+                            row_r,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, active_row_border),
+                            egui::StrokeKind::Middle,
+                        );
+                        let pill_rect = Rect::from_min_size(
+                            Pos2::new(row_r.left() + 3.0, row_r.center().y - 10.0),
+                            Vec2::new(3.0, 20.0),
+                        );
+                        ui.painter()
+                            .rect_filled(pill_rect, CornerRadius::same(2), pal.primary);
                     } else if row_resp.hovered() {
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(8), pal.bg_hover);
@@ -16772,7 +17426,7 @@ impl ZaloGuiApp {
                         icon,
                         17.0,
                         if active {
-                            Color32::WHITE
+                            active_icon_fg
                         } else {
                             pal.text_secondary
                         },
@@ -16781,9 +17435,13 @@ impl ZaloGuiApp {
                         Pos2::new(row_r.left() + 44.0, row_r.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
-                        FontId::proportional(13.5),
                         if active {
-                            Color32::WHITE
+                            FontId::new(13.5, font_family_semibold())
+                        } else {
+                            FontId::proportional(13.5)
+                        },
+                        if active {
+                            active_label_fg
                         } else {
                             pal.text_primary
                         },
@@ -17287,19 +17945,25 @@ impl ZaloGuiApp {
                                 Vec2::new(ui.available_width(), 52.0),
                                 Sense::click(),
                             );
+                            let (active_bg, active_border, _, active_label_fg) =
+                                pal.contacts_active_nav_colors();
                             if is_sel {
-                                let active_bg = if pal.is_dark {
-                                    Color32::from_rgb(28, 56, 98)
-                                } else {
-                                    pal.primary.linear_multiply(0.16)
-                                };
                                 ui.painter()
                                     .rect_filled(row_rect, CornerRadius::same(8), active_bg);
                                 ui.painter().rect_stroke(
                                     row_rect,
                                     CornerRadius::same(8),
-                                    Stroke::new(1.0_f32, pal.primary.linear_multiply(0.55)),
+                                    Stroke::new(1.0_f32, active_border),
                                     egui::StrokeKind::Middle,
+                                );
+                                let pill_rect = Rect::from_min_size(
+                                    Pos2::new(row_rect.left() + 3.0, row_rect.center().y - 10.0),
+                                    Vec2::new(3.0, 20.0),
+                                );
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(2),
+                                    pal.primary,
                                 );
                             } else if row_resp.hovered() {
                                 ui.painter().rect_filled(
@@ -17324,8 +17988,8 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 truncate_chars(&resolved_name, 22),
                                 FontId::proportional(13.2),
-                                if is_sel && pal.is_dark {
-                                    Color32::WHITE
+                                if is_sel {
+                                    active_label_fg
                                 } else {
                                     pal.text_primary
                                 },
@@ -17344,11 +18008,7 @@ impl ZaloGuiApp {
                                 egui::Align2::LEFT_CENTER,
                                 sub_line,
                                 FontId::proportional(11.3),
-                                if is_sel && pal.is_dark {
-                                    Color32::from_rgb(190, 212, 248)
-                                } else {
-                                    pal.text_secondary
-                                },
+                                pal.text_secondary,
                             );
                             if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 self.feed_target_uid = prof.uid.clone();
@@ -17499,6 +18159,8 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: ckey.clone(),
                                     url: prof.cover_url.clone(),
+                                    force_retry: false,
+                                    account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }
                         }
@@ -17805,6 +18467,8 @@ impl ZaloGuiApp {
                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                         key: mkey.clone(),
                                         url: m.thumbnail.clone(),
+                                        force_retry: false,
+                                        account_epoch: crate::account_manager::account_epoch(),
                                     });
                                 }
                             }
@@ -17914,6 +18578,8 @@ impl ZaloGuiApp {
                                                     let _ = tx.send(WorkerCmd::FetchStickerImage {
                                                         key: mkey.clone(),
                                                         url: m.thumbnail.clone(),
+                                                        force_retry: false,
+                                                        account_epoch: crate::account_manager::account_epoch(),
                                                     });
                                                 }
                                             }
@@ -18173,6 +18839,8 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::FetchStickerImage {
                                     key: tkey.clone(),
                                     url: item.thumbnail.clone(),
+                                    force_retry: false,
+                                    account_epoch: crate::account_manager::account_epoch(),
                                 });
                             }
                         }

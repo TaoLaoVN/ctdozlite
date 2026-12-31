@@ -312,16 +312,321 @@ pub struct MessageStore {
     pub conn: Connection,
     pub(crate) backup_account: Option<String>,
 }
-/// Returns the database path scoped to the active account UIN.
-/// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
-/// Otherwise falls back to `zalo_history.db`.
-pub fn db_path_for_account(uin: &str) -> String {
+/// Returns the plaintext SQLite database path scoped to `uin` (`accounts/<uin>_history.db`).
+pub fn plain_db_path_for_account(uin: &str) -> String {
     if !crate::account_manager::is_safe_uin(uin) {
         "zalo_history.db".to_string()
     } else {
         let _ = std::fs::create_dir_all("accounts");
         format!("accounts/{uin}_history.db")
     }
+}
+
+/// Returns the encrypted SQLCipher database path scoped to `uin` (`accounts/<uin>_history.ctdo`).
+pub fn encrypted_db_path_for_account(uin: &str) -> String {
+    if !crate::account_manager::is_safe_uin(uin) {
+        "zalo_history.ctdo".to_string()
+    } else {
+        let _ = std::fs::create_dir_all("accounts");
+        format!("accounts/{uin}_history.ctdo")
+    }
+}
+
+/// Returns the active database path scoped to `uin`.
+/// Selects `accounts/<uin>_history.ctdo` when encrypted mode is active; otherwise `accounts/<uin>_history.db`.
+pub fn db_path_for_account(uin: &str) -> String {
+    if !crate::account_manager::is_safe_uin(uin) {
+        "zalo_history.db".to_string()
+    } else {
+        let _ = std::fs::create_dir_all("accounts");
+        let enc = format!("accounts/{uin}_history.ctdo");
+        if std::path::Path::new(&enc).exists() || crate::ctdo_vault::is_account_db_encrypted(uin) {
+            enc
+        } else {
+            format!("accounts/{uin}_history.db")
+        }
+    }
+}
+
+/// Row counts across core tables captured during encrypted/plaintext DB migration checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbCryptoReport {
+    pub messages: i64,
+    pub threads: i64,
+    pub drafts: i64,
+    pub saved_items: i64,
+    pub reminders: i64,
+    pub edits: i64,
+    pub group_notes: i64,
+}
+
+fn extract_encrypted_db_uin(path: &str) -> Option<String> {
+    let fname = std::path::Path::new(path).file_name()?.to_str()?;
+    let uin = fname.strip_suffix("_history.ctdo")?;
+    crate::account_manager::is_safe_uin(uin).then(|| uin.to_string())
+}
+
+fn apply_sqlcipher_key(conn: &Connection, key_hex: &str) -> Result<()> {
+    if !crate::ctdo_vault::is_valid_hex_key_256(key_hex) {
+        anyhow::bail!("khóa SQLCipher không hợp lệ (cần đúng 64 ký tự hex)");
+    }
+    let normalized = key_hex.to_ascii_lowercase();
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{normalized}'\"; PRAGMA secure_delete = ON;"
+    ))?;
+    Ok(())
+}
+
+fn count_table_rows(conn: &Connection, table: &str) -> Result<i64> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+        row.get(0)
+    })?;
+    Ok(count)
+}
+
+fn snapshot_table_counts(conn: &Connection) -> Result<DbCryptoReport> {
+    Ok(DbCryptoReport {
+        messages: count_table_rows(conn, "messages")?,
+        threads: count_table_rows(conn, "threads")?,
+        drafts: count_table_rows(conn, "drafts")?,
+        saved_items: count_table_rows(conn, "saved_items")?,
+        reminders: count_table_rows(conn, "message_reminders")?,
+        edits: count_table_rows(conn, "message_edits")?,
+        group_notes: count_table_rows(conn, "group_notes")?,
+    })
+}
+
+fn remove_sqlite_with_sidecars(base_path: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{base_path}{suffix}"));
+    }
+}
+
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn verify_integrity_ok(conn: &Connection) -> Result<()> {
+    let status: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if !status.eq_ignore_ascii_case("ok") {
+        anyhow::bail!("kiểm tra toàn vẹn SQLite thất bại: {status}");
+    }
+    Ok(())
+}
+
+/// Migrate `accounts/<uin>_history.db` into an encrypted SQLCipher `accounts/<uin>_history.ctdo`
+/// file, verifying header, ciphertext leak resistance, wrong-key rejection, `integrity_check`,
+/// and exact table row counts before atomically committing and removing the plaintext file.
+pub fn encrypt_account_history_db(uin: &str) -> Result<DbCryptoReport> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("UIN không hợp lệ khi mã hóa lịch sử");
+    }
+    crate::sqlcipher_provider::ensure_linked();
+    crate::chat::with_account_storage_lock(|| {
+        let plain_path = plain_db_path_for_account(uin);
+        let target_path = encrypted_db_path_for_account(uin);
+        let staging_path = format!("{target_path}.migrating");
+        let plain_exists = std::path::Path::new(&plain_path).exists();
+        let target_exists = std::path::Path::new(&target_path).exists();
+
+        if target_exists && !plain_exists {
+            let store = MessageStore::open(&target_path)?;
+            verify_integrity_ok(&store.conn)?;
+            return snapshot_table_counts(&store.conn);
+        }
+        if !plain_exists {
+            anyhow::bail!("không tìm thấy cơ sở dữ liệu lịch sử để mã hóa");
+        }
+
+        let key_hex = crate::ctdo_vault::get_or_create_db_key_hex(uin)?;
+        remove_sqlite_with_sidecars(&staging_path);
+
+        let src = Connection::open(&plain_path)?;
+        src.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let src_ver: i64 = src.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let src_counts = snapshot_table_counts(&src)?;
+        let sample_text: Option<String> = src
+            .query_row(
+                "SELECT text FROM messages WHERE length(text) >= 16 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let export_res = (|| -> Result<()> {
+            src.execute(
+                "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+                params![&staging_path, format!("x'{}'", key_hex.as_str())],
+            )?;
+            src.execute_batch("SELECT sqlcipher_export('encrypted');")?;
+            src.execute_batch(&format!("PRAGMA encrypted.user_version = {src_ver};"))?;
+            src.execute_batch("DETACH DATABASE encrypted;")?;
+            Ok(())
+        })();
+        drop(src);
+        if let Err(err) = export_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        let verify_res = (|| -> Result<()> {
+            let raw_bytes = std::fs::read(&staging_path)?;
+            if raw_bytes.starts_with(b"SQLite format 3\0") {
+                anyhow::bail!("tệp mã hóa vẫn lộ tiêu đề SQLite plaintext");
+            }
+            if let Some(ref sample) = sample_text {
+                if bytes_contain_subslice(&raw_bytes, sample.as_bytes()) {
+                    anyhow::bail!("tệp mã hóa vẫn chứa nội dung tin nhắn plaintext");
+                }
+            }
+            drop(raw_bytes);
+
+            let wrong_key = "0".repeat(64);
+            let wrong_conn = Connection::open(&staging_path)?;
+            let _ = apply_sqlcipher_key(&wrong_conn, &wrong_key);
+            let wrong_ok = wrong_conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .is_ok();
+            drop(wrong_conn);
+            if wrong_ok {
+                anyhow::bail!("tệp mã hóa chấp nhận khóa sai");
+            }
+
+            let verify_store = MessageStore::open_with_raw_key(&staging_path, key_hex.as_str())?;
+            verify_integrity_ok(&verify_store.conn)?;
+            let dst_ver: i64 = verify_store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if dst_ver != src_ver {
+                anyhow::bail!("sai lệch user_version sau khi mã hóa ({dst_ver} != {src_ver})");
+            }
+            MessageStore::ensure_fts_schema(&verify_store.conn);
+            let dst_counts = snapshot_table_counts(&verify_store.conn)?;
+            if dst_counts != src_counts {
+                anyhow::bail!("số lượng bản ghi sau khi mã hóa không khớp bản gốc");
+            }
+            let _ = verify_store
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        if let Err(err) = verify_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        std::fs::rename(&staging_path, &target_path)?;
+        crate::ctdo_vault::set_account_db_encrypted(uin, true)?;
+        let final_store = MessageStore::open(&target_path)?;
+        let final_counts = snapshot_table_counts(&final_store.conn)?;
+        drop(final_store);
+        if final_counts != src_counts {
+            anyhow::bail!("kiểm chứng lần cuối trên tệp .ctdo không khớp bản gốc");
+        }
+        remove_sqlite_with_sidecars(&plain_path);
+        Ok(final_counts)
+    })
+}
+
+/// Decrypt `accounts/<uin>_history.ctdo` back into a `v0.2.1`-compatible plaintext SQLite
+/// `accounts/<uin>_history.db`, verifying header, `integrity_check`, and exact row counts
+/// before atomically committing and removing the encrypted file.
+pub fn decrypt_account_history_db(uin: &str) -> Result<DbCryptoReport> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("UIN không hợp lệ khi giải mã lịch sử");
+    }
+    crate::sqlcipher_provider::ensure_linked();
+    crate::chat::with_account_storage_lock(|| {
+        let plain_path = plain_db_path_for_account(uin);
+        let enc_path = encrypted_db_path_for_account(uin);
+        let staging_path = format!("{plain_path}.migrating");
+        let plain_exists = std::path::Path::new(&plain_path).exists();
+        let enc_exists = std::path::Path::new(&enc_path).exists();
+
+        if plain_exists && !enc_exists {
+            let store = MessageStore::open(&plain_path)?;
+            verify_integrity_ok(&store.conn)?;
+            return snapshot_table_counts(&store.conn);
+        }
+        if !enc_exists {
+            anyhow::bail!("không tìm thấy cơ sở dữ liệu mã hóa để giải mã");
+        }
+
+        let key_hex = crate::ctdo_vault::load_db_key_hex(uin)?;
+        remove_sqlite_with_sidecars(&staging_path);
+
+        let src = Connection::open(&enc_path)?;
+        apply_sqlcipher_key(&src, key_hex.as_str())?;
+        src.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let src_ver: i64 = src.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let src_counts = snapshot_table_counts(&src)?;
+
+        let export_res = (|| -> Result<()> {
+            src.execute(
+                "ATTACH DATABASE ?1 AS plaintext KEY ''",
+                params![&staging_path],
+            )?;
+            src.execute_batch("SELECT sqlcipher_export('plaintext');")?;
+            src.execute_batch(&format!("PRAGMA plaintext.user_version = {src_ver};"))?;
+            src.execute_batch("DETACH DATABASE plaintext;")?;
+            Ok(())
+        })();
+        drop(src);
+        if let Err(err) = export_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        let verify_res = (|| -> Result<()> {
+            let mut hdr = [0u8; 16];
+            use std::io::Read;
+            let mut f = std::fs::File::open(&staging_path)?;
+            f.read_exact(&mut hdr)?;
+            drop(f);
+            if &hdr != b"SQLite format 3\0" {
+                anyhow::bail!("tệp giải mã không có tiêu đề SQLite hợp lệ");
+            }
+
+            let verify_conn = Connection::open(&staging_path)?;
+            verify_integrity_ok(&verify_conn)?;
+            let dst_ver: i64 = verify_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if dst_ver != src_ver {
+                anyhow::bail!("sai lệch user_version sau khi giải mã ({dst_ver} != {src_ver})");
+            }
+            MessageStore::ensure_fts_schema(&verify_conn);
+            let dst_counts = snapshot_table_counts(&verify_conn)?;
+            if dst_counts != src_counts {
+                anyhow::bail!("số lượng bản ghi sau khi giải mã không khớp bản mã hóa");
+            }
+            let _ = verify_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        if let Err(err) = verify_res {
+            remove_sqlite_with_sidecars(&staging_path);
+            return Err(err);
+        }
+
+        std::fs::rename(&staging_path, &plain_path)?;
+        crate::ctdo_vault::set_account_db_encrypted(uin, false)?;
+        let final_store = MessageStore::open(&plain_path)?;
+        let final_counts = snapshot_table_counts(&final_store.conn)?;
+        drop(final_store);
+        if final_counts != src_counts {
+            anyhow::bail!("kiểm chứng lần cuối trên tệp .db không khớp bản mã hóa");
+        }
+        remove_sqlite_with_sidecars(&enc_path);
+        Ok(final_counts)
+    })
 }
 
 pub(crate) fn restored_message_id(thread_id: &str, original_id: &str) -> String {
@@ -650,10 +955,16 @@ impl MessageStore {
         path: &str,
         check: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Self> {
+        crate::sqlcipher_provider::ensure_linked();
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
-            Connection::open(path)?
+            let conn = Connection::open(path)?;
+            if let Some(uin) = extract_encrypted_db_uin(path) {
+                let key_hex = crate::ctdo_vault::load_db_key_hex(&uin)?;
+                apply_sqlcipher_key(&conn, key_hex.as_str())?;
+            }
+            conn
         };
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         check(&conn)?;
@@ -663,6 +974,25 @@ impl MessageStore {
             conn,
             backup_account: None,
         })
+    }
+
+    /// Open a SQLCipher-encrypted database at `path` using an explicit 64-hex raw key.
+    ///
+    /// # Errors
+    /// Returns an error when the key is invalid, wrong, or schema initialization fails.
+    pub fn open_with_raw_key(path: &str, key_hex: &str) -> Result<Self> {
+        crate::sqlcipher_provider::ensure_linked();
+        let conn = Connection::open(path)?;
+        apply_sqlcipher_key(&conn, key_hex)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Self::supported_schema_version(&conn)?;
+        Self::configure_connection(&conn);
+        let store = Self {
+            conn,
+            backup_account: None,
+        };
+        store.ensure_schema()?;
+        Ok(store)
     }
 
     /// Apply per-connection SQLite PRAGMAs (`WAL`, `NORMAL`, `foreign_keys`, bounded cache).
@@ -3658,6 +3988,13 @@ impl MessageStore {
             // Sentinel: negative keeps the CASE on the stored value.
             (-1, -1)
         };
+        let incoming_read = if !t.last_read_msg_id.is_empty()
+            && t.last_read_msg_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            t.last_read_msg_id.as_str()
+        } else {
+            ""
+        };
         conn.execute(
             "INSERT INTO threads (thread_id, name, is_group, last_ts, vanish_duration_sec, vanish_started_at_sec, last_read_msg_id, contact_name)
              VALUES (?1, ?2, ?3, ?4, CASE WHEN ?5 < 0 THEN 0 ELSE ?5 END, CASE WHEN ?6 < 0 THEN 0 ELSE ?6 END, ?7, ?8)
@@ -3707,7 +4044,19 @@ impl MessageStore {
                      ELSE excluded.vanish_started_at_sec
                  END,
                  last_read_msg_id = CASE
-                     WHEN excluded.last_read_msg_id IS NOT NULL AND excluded.last_read_msg_id != ''
+                     WHEN excluded.last_read_msg_id IS NOT NULL
+                          AND excluded.last_read_msg_id != ''
+                          AND excluded.last_read_msg_id NOT GLOB '*[^0-9]*'
+                          AND (
+                              threads.last_read_msg_id IS NULL
+                              OR threads.last_read_msg_id = ''
+                              OR threads.last_read_msg_id GLOB '*[^0-9]*'
+                              OR length(ltrim(excluded.last_read_msg_id, '0')) > length(ltrim(threads.last_read_msg_id, '0'))
+                              OR (
+                                  length(ltrim(excluded.last_read_msg_id, '0')) = length(ltrim(threads.last_read_msg_id, '0'))
+                                  AND ltrim(excluded.last_read_msg_id, '0') > ltrim(threads.last_read_msg_id, '0')
+                              )
+                          )
                      THEN excluded.last_read_msg_id
                      ELSE threads.last_read_msg_id
                  END",
@@ -3718,7 +4067,7 @@ impl MessageStore {
                 t.last_ts,
                 vanish_dur,
                 vanish_start,
-                t.last_read_msg_id,
+                incoming_read,
                 if contact_name { 1i64 } else { 0i64 },
             ],
         )?;
@@ -3733,14 +4082,43 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Lưu read-point (id tin cuối đã đọc) của 1 thread (#119). Upsert an toàn
-    /// kể cả khi thread chưa có row.
+    /// Lưu read-point (id tin cuối đã đọc) của 1 thread (#119, #433). Upsert an toàn
+    /// kể cả khi thread chưa có row, chỉ cập nhật đơn điệu tăng theo ID số.
     pub fn set_thread_read(&mut self, thread_id: &str, last_msg_id: &str) -> Result<()> {
+        let trimmed_tid = thread_id.trim();
+        let trimmed_msg = last_msg_id.trim();
+        if trimmed_tid.is_empty()
+            || trimmed_msg.is_empty()
+            || !trimmed_msg.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(());
+        }
+        let canonical_group = Self::prefixed_numeric_group_id(trimmed_tid);
+        let is_group_flag = if canonical_group.is_some() { 1i64 } else { 0i64 };
+        let canonical_tid = canonical_group.unwrap_or_else(|| trimmed_tid.to_string());
         self.conn.execute(
-            "INSERT INTO threads (thread_id, last_read_msg_id)
-             VALUES (?1, ?2)
-             ON CONFLICT(thread_id) DO UPDATE SET last_read_msg_id = excluded.last_read_msg_id",
-            params![thread_id, last_msg_id],
+            "INSERT INTO threads (thread_id, is_group, last_read_msg_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 is_group = MAX(COALESCE(threads.is_group, 0), excluded.is_group),
+                 last_read_msg_id = CASE
+                     WHEN excluded.last_read_msg_id IS NOT NULL
+                          AND excluded.last_read_msg_id != ''
+                          AND excluded.last_read_msg_id NOT GLOB '*[^0-9]*'
+                          AND (
+                              threads.last_read_msg_id IS NULL
+                              OR threads.last_read_msg_id = ''
+                              OR threads.last_read_msg_id GLOB '*[^0-9]*'
+                              OR length(ltrim(excluded.last_read_msg_id, '0')) > length(ltrim(threads.last_read_msg_id, '0'))
+                              OR (
+                                  length(ltrim(excluded.last_read_msg_id, '0')) = length(ltrim(threads.last_read_msg_id, '0'))
+                                  AND ltrim(excluded.last_read_msg_id, '0') > ltrim(threads.last_read_msg_id, '0')
+                              )
+                          )
+                     THEN excluded.last_read_msg_id
+                     ELSE threads.last_read_msg_id
+                 END",
+            params![canonical_tid, is_group_flag, trimmed_msg],
         )?;
         Ok(())
     }
@@ -4290,16 +4668,43 @@ impl MessageStore {
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
         use rusqlite::OptionalExtension;
 
-        self.merge_stored_thread_metadata(threads)?;
-        let mut latest = self.conn.prepare(
+        #[cfg(not(feature = "board-games"))]
+        const LATEST_SUMMARY_SQL: &str =
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
              FROM messages WHERE thread_id = ?1 AND TRIM(COALESCE(text, '')) != ''
-             ORDER BY ts DESC LIMIT 1",
-        )?;
-        let mut is_blank_row = self.conn.prepare(
-            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''",
-        )?;
+             ORDER BY ts DESC LIMIT 1";
+        #[cfg(feature = "board-games")]
+        const LATEST_SUMMARY_SQL: &str =
+            "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
+                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
+             FROM messages
+             WHERE thread_id = ?1
+               AND TRIM(COALESCE(text, '')) != ''
+               AND NOT (
+                   substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                   AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+               )
+             ORDER BY ts DESC LIMIT 1";
+
+        #[cfg(not(feature = "board-games"))]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages WHERE msg_id = ?1 AND TRIM(COALESCE(text, '')) = ''";
+        #[cfg(feature = "board-games")]
+        const SKIPPABLE_SNAPSHOT_ROW_SQL: &str =
+            "SELECT 1 FROM messages
+             WHERE msg_id = ?1
+               AND (
+                   TRIM(COALESCE(text, '')) = ''
+                   OR (
+                       substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), 1, 16) = '[[CTDOZ_GAME_V1:'
+                       AND substr(TRIM(COALESCE(text, ''), char(9, 10, 11, 12, 13, 32)), -2) = ']]'
+                   )
+               )";
+
+        self.merge_stored_thread_metadata(threads)?;
+        let mut latest = self.conn.prepare(LATEST_SUMMARY_SQL)?;
+        let mut is_skippable_row = self.conn.prepare(SKIPPABLE_SNAPSHOT_ROW_SQL)?;
         for thread in threads {
             let row = latest
                 .query_row([&thread.id], |row| {
@@ -4317,7 +4722,7 @@ impl MessageStore {
                 let meta = &mut thread.presentation;
                 if thread.preview.is_empty()
                     || ts > meta.last_message_ts
-                    || is_blank_row.exists([&meta.last_message_id])?
+                    || is_skippable_row.exists([&meta.last_message_id])?
                 {
                     thread.preview = text.replace('\n', " ");
                     thread.time = crate::clock::message_time(ts);
@@ -4491,6 +4896,50 @@ impl MessageStore {
     /// Hydrate a bounded page for exactly one conversation.
     pub fn hydrate_thread_page(&self, thread: &mut Thread, limit: usize) -> Result<usize> {
         self.hydrate_single_thread(thread, limit)
+    }
+
+    /// Look up a message in `thread.id` by exact `msg_id` or `cli_msg_id` in SQLite.
+    ///
+    /// If found, hydrates the thread down to (and including) `context_before` messages preceding
+    /// the target so `unique_reference_index` can jump to it. Returns `Ok(true)` when the target
+    /// exists in SQLite and hydration succeeded, or `Ok(false)` when absent.
+    pub fn hydrate_thread_for_reference(
+        &self,
+        thread: &mut Thread,
+        reference: &str,
+        context_before: usize,
+    ) -> Result<bool> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || thread.id.is_empty() {
+            return Ok(false);
+        }
+        let target_ts: Option<i64> = match self.conn.query_row(
+            "SELECT ts FROM messages
+             WHERE thread_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)
+             LIMIT 1",
+            params![&thread.id, trimmed],
+            |r| r.get(0),
+        ) {
+            Ok(ts) => Some(ts),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(ts) = target_ts else {
+            return Ok(false);
+        };
+        let newer_or_equal: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND ts >= ?2",
+                params![&thread.id, ts],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let needed_limit = (newer_or_equal.max(1) as usize)
+            .saturating_add(context_before)
+            .max(Self::PRELOAD_MSGS);
+        self.hydrate_single_thread(thread, needed_limit)?;
+        Ok(true)
     }
 
     /// Hydrate a single thread from SQLite without scanning other threads in the database.

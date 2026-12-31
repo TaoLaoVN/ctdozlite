@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.2.1-beta3"
+version = "0.2.2-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -40,7 +40,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ab_glyph = "0.2"
 ratatui = "0.30"
 crossterm = "0.29"
-rusqlite = { version = "0.44", features = ["bundled", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
@@ -67,6 +67,8 @@ emojis = "0.9"
 ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Direct X11 image clipboard ownership so large PNG copies stay alive without xclip INCR stalls (#420; already in the tree via egui-winit).
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
 raw-window-handle = "0.6"
@@ -90,6 +92,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).
 libc = "0.2"
+memmap2 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -111,6 +114,8 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
@@ -173,6 +178,7 @@ assets = [
 [features]
 default = []
 wasm-zproto = ["dep:wasmtime"]
+board-games = []
 
 [profile.release]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and
